@@ -172,6 +172,43 @@ class QuestionnaireViewModelAiSummaryTest {
   }
 
   @Test
+  fun `flagged photos are listed high risk first, then low risk, each in capture order`() {
+    val viewModel = questionnaireViewModel()
+    val photos =
+      listOf(
+        "low-a.jpg" to "low-risk-suspicious",
+        "clear.jpg" to "non-suspicious",
+        "high-a.jpg" to "high-risk-suspicious",
+        "low-b.jpg" to "low-risk-suspicious",
+        "high-b.jpg" to "high-risk-suspicious",
+      )
+    val questionnaire =
+      Questionnaire().apply {
+        photos.forEachIndexed { i, (_, result) -> addItem(aiQuestionnaireItem("image-$i", result, "80")) }
+        addItem(Questionnaire.QuestionnaireItemComponent().apply { linkId = "image-5" })
+      }
+    val questionnaireResponse =
+      QuestionnaireResponse().apply {
+        photos.forEachIndexed { i, (title, _) -> addItem(attachmentResponseItem("image-$i", title)) }
+        // A result that survives only in the hidden item is ranked the same way.
+        addItem(attachmentResponseItem("image-5", "high-c.jpg"))
+        addItem(
+          QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+            linkId = "image-5-ai-result"
+            addAnswer().value = StringType("high-risk-suspicious|80")
+          },
+        )
+      }
+
+    val summary = viewModel.summarizeAiInference(questionnaireResponse, questionnaire, threeClass)
+
+    assertEquals(
+      listOf("high-a.jpg", "high-b.jpg", "high-c.jpg", "low-a.jpg", "low-b.jpg"),
+      summary.suspiciousImages,
+    )
+  }
+
+  @Test
   fun `a site case rule can need low-risk on two photos`() {
     val viewModel = questionnaireViewModel()
     val twoPhotos =

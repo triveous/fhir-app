@@ -331,7 +331,7 @@
 
     <string name="ai_result_title">AI Result</string>
     <string name="suspicious_result">Refer to a dentist</string>
-    <string name="suspicious_result_desc">AI recommends referral. In case \nof doubt, talk to your supervisor.</string>
+    <string name="suspicious_result_desc">AI recommends referral. In case of doubt, talk to your supervisor.</string>
     <string name="nonsuspicious_result">No referral required</string>
     <string name="nonsuspicious_result_desc">AI does not recommend referral. If lesion is visible, refer the case.</string>
     <string name="ai_detected_lesions">AI-DETECTED LESIONS</string>
@@ -342,8 +342,8 @@
     <string name="ai_class_high_risk_suspicious">High-risk suspicious</string>
     <string name="ai_result_low_risk">Low risk: refer to a dentist</string>
     <string name="ai_result_low_risk_desc">AI found low-risk signs and recommends referral. If in doubt, talk to your supervisor.</string>
-    <string name="ai_result_high_risk">High risk: refer to a dentist</string>
-    <string name="ai_result_high_risk_desc">AI found high-risk signs and recommends referral. If in doubt, talk to your supervisor.</string>
+    <string name="ai_result_high_risk">Urgently refer to a dentist</string>
+    <string name="ai_result_high_risk_desc">AI recommends referral. In case of doubt, talk to your supervisor.</string>
     <string name="refer_case">STILL REFER?</string>
     <string name="done_upper">COMPLETE</string>
 

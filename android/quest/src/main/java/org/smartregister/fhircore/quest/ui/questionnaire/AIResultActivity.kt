@@ -18,8 +18,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -29,9 +31,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -165,30 +173,61 @@ class AIResultActivity : ComponentActivity() {
     }
 }
 
-/** Background, heading and description of each result screen. */
+/** Background, texts and illustration of each result screen. */
 private data class ResultScreenContent(
     val background: Color,
     @androidx.annotation.StringRes val heading: Int,
     @androidx.annotation.StringRes val description: Int,
+    @androidx.annotation.DrawableRes val illustration: Int,
+    val illustrationSize: Dp = 120.dp,
+    val maxPadding: Dp = 48.dp,
 )
 
 private fun ResultScreenStyle.content(): ResultScreenContent =
     when (this) {
         ResultScreenStyle.LEGACY_SUSPICIOUS ->
-            ResultScreenContent(Colors.CORNSILK, R.string.suspicious_result, R.string.suspicious_result_desc)
+            ResultScreenContent(
+                Colors.CORNSILK,
+                R.string.suspicious_result,
+                R.string.suspicious_result_desc,
+                R.drawable.positive_sign,
+            )
         ResultScreenStyle.LEGACY_NON_SUSPICIOUS,
         ResultScreenStyle.BLUE ->
-            ResultScreenContent(LighterBlue, R.string.nonsuspicious_result, R.string.nonsuspicious_result_desc)
+            ResultScreenContent(
+                LighterBlue,
+                R.string.nonsuspicious_result,
+                R.string.nonsuspicious_result_desc,
+                R.drawable.negative_sign,
+            )
         ResultScreenStyle.ORANGE ->
-            ResultScreenContent(Colors.RESULT_ORANGE, R.string.ai_result_low_risk, R.string.ai_result_low_risk_desc)
+            ResultScreenContent(
+                Colors.RESULT_ORANGE,
+                R.string.ai_result_low_risk,
+                R.string.ai_result_low_risk_desc,
+                R.drawable.positive_sign,
+            )
         ResultScreenStyle.RED ->
-            ResultScreenContent(Colors.RESULT_RED, R.string.ai_result_high_risk, R.string.ai_result_high_risk_desc)
+            ResultScreenContent(
+                Colors.RESULT_RED,
+                R.string.ai_result_high_risk,
+                R.string.ai_result_high_risk_desc,
+                R.drawable.ic_ai_result_high_risk,
+                illustrationSize = 100.dp,
+                maxPadding = 64.dp,
+            )
     }
 
-private val ResultScreenStyle.isLegacy: Boolean
-    get() = this == ResultScreenStyle.LEGACY_SUSPICIOUS || this == ResultScreenStyle.LEGACY_NON_SUSPICIOUS
+/** Fixed gaps between the illustration and the lesion photos. */
+private val SECTION_GAPS = 48.dp
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** How much of the lesion photos shows above the buttons on the 360 x 640 dp Figma frame. */
+private val LESION_PHOTO_PEEK = 102.dp
+
+/** Full line height on every line, as Figma lays text out (Compose trims the first and last). */
+private val FIGMA_LINE_HEIGHT =
+    LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None)
+
 @Composable
 fun AIResultScreen(
     isSuspicious: Boolean,
@@ -219,226 +258,59 @@ fun AIResultScreen(
             .fillMaxSize()
             .background(backgroundColor)
     ) {
-        // Top App Bar
-        TopAppBar(
-            title = {
-                Text(
-                    text = title,
-                    fontSize = 20.sp,
-                    style = body18Medium().copy(color = WHITE)
-                )
-            },
-            navigationIcon = {
-                IconButton(onClick = onClose) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_arrow_back),
-                        contentDescription = "Back",
-                        tint = Color.White
-                    )
-                }
-            },
-            colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = PrimaryColor
-            )
-        )
-
-        // Content
-        Column(
+        // Plain row instead of TopAppBar: the design's bar is 56 dp and applyWindowInsetListener()
+        // already pads the activity for the system bars, which TopAppBar would add a second time.
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .background(PrimaryColor)
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Main Illustration and Text
+            IconButton(onClick = onClose) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_arrow_back),
+                    contentDescription = "Back",
+                    tint = Color.White
+                )
+            }
+            Text(
+                text = title,
+                style = body18Medium().copy(color = WHITE, fontSize = 20.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+            )
+        }
+
+        // Only the content scrolls. The buttons below it keep their place, so they stay fully visible
+        // on short screens, with large text or with a 3-button navigation bar.
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            // Screens shorter than the design, and larger text, get less empty space around the
+            // summary so the top of the lesion photos still shows above the buttons.
+            val textHeight = 102.dp * LocalDensity.current.fontScale
+            val freeHeight =
+                maxHeight - content.illustrationSize - textHeight - SECTION_GAPS - LESION_PHOTO_PEEK
+            val summaryPadding = (freeHeight / 2).coerceIn(16.dp, content.maxPadding)
             Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .heightIn(min = maxHeight),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(top = 48.dp)
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
-                // Illustration
-                Box(
-                    modifier = Modifier.size(124.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        painter = painterResource(
-                            id = if (isSuspicious) R.drawable.positive_sign else R.drawable.negative_sign
-                        ),
-                        contentDescription = "Result Illustration",
-                        modifier = Modifier.size(120.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Text(
-                    text = stringResource(content.heading),
-                    style = body18Medium().copy(
-                        color = Color(0xFF3D392E),
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Medium
-                    ),
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                ResultSummary(content = content, verticalPadding = summaryPadding)
+                DetectedLesions(
+                    isSuspicious = isSuspicious,
+                    images = displayableSuspiciousImages,
+                    onImageClick = { fullScreenImageUrl = it }
                 )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    text = stringResource(content.description),
-                    style = body18Medium().copy(
-                        color = Color(0xAB3D392E),
-                        fontWeight = FontWeight.Normal,
-                        lineHeight = 24.sp,
-                        fontSize = 18.sp,
-                    ),
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    // Today's screens keep their fixed box; the 3-class texts are longer.
-                    modifier =
-                        if (screenStyle.isLegacy) Modifier.width(264.dp).height(64.dp)
-                        else Modifier.width(264.dp).heightIn(min = 64.dp)
-                )
-            }
-
-            // AI-DETECTED LESIONS Section
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 24.dp)
-            ) {
-                Text(
-                    text = stringResource(R.string.ai_detected_lesions),
-                    style = body18Medium().copy(
-                        color = Color(0xAB2F363D),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.8.sp
-                    ),
-                    modifier = Modifier.padding(bottom = 12.dp)
-                )
-
-                if (isSuspicious && displayableSuspiciousImages.isNotEmpty()) {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        items(displayableSuspiciousImages, key = { it }) { imagePath ->
-                            Box(
-                                modifier = Modifier
-                                    .size(width = 264.dp, height = 237.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color.White)
-                                    .clickable { fullScreenImageUrl = imagePath },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                LocalGlideImage(
-                                    path = imagePath,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                        }
-                    }
-                } else if (!isSuspicious) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(56.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.White.copy(alpha = 0.64f)),
-                        contentAlignment = Alignment.CenterStart
-                    ) {
-                        Text(
-                            text = stringResource(R.string.no_lesions_found),
-                            modifier = Modifier.padding(start = 16.dp),
-                            style = body18Medium().copy(
-                                color = Color(0xFF3D392E),
-                                fontSize = 18.sp
-                            )
-                        )
-                    }
-                } else {
-                    // Suspicious but no images found
-                    Text(
-                        text = "No images available",
-                        color = Color.Gray,
-                        modifier = Modifier.padding(vertical = 8.dp)
-                    )
-                }
-            }
-
-            // Bottom Buttons
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 24.dp)
-            ) {
-                if (isSuspicious) {
-                    Button(
-                        onClick = onClose,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PrimaryColor
-                        ),
-                        shape = RoundedCornerShape(2.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.done_upper),
-                            style = body18Medium().copy(
-                                color = WHITE,
-                                letterSpacing = 2.25.sp,
-                                fontSize = 16.sp
-                            )
-                        )
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onRefer,
-                            modifier = Modifier
-                                .weight(1f)
-                                .background(Color.White)
-                                .fillMaxHeight(),
-                            shape = RoundedCornerShape(2.dp),
-                            border = BorderStroke(1.dp, PrimaryColor)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.refer_case),
-                                style = body18Medium().copy(
-                                    color = PrimaryColor,
-                                    letterSpacing = 1.25.sp,
-                                    fontSize = 16.sp
-                                )
-                            )
-                        }
-                        Button(
-                            onClick = onClose,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = PrimaryColor
-                            ),
-                            shape = RoundedCornerShape(2.dp)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.done_upper),
-                                style = body18Medium().copy(
-                                    color = WHITE,
-                                    letterSpacing = 1.25.sp,
-                                    fontSize = 16.sp
-                                )
-                            )
-                        }
-                    }
-                }
             }
         }
+
+        ResultActions(isSuspicious = isSuspicious, onClose = onClose, onRefer = onRefer)
     }
 
     // Full Screen Overlay
@@ -447,6 +319,199 @@ fun AIResultScreen(
             path = fullScreenImageUrl!!,
             onClose = { fullScreenImageUrl = null }
         )
+    }
+}
+
+/** Illustration, heading and description. */
+@Composable
+private fun ResultSummary(content: ResultScreenContent, verticalPadding: Dp) {
+    // Grows with the user's font size so the lines break the same way until the screen edge.
+    val descriptionWidth = with(LocalDensity.current) { 264.sp.toDp() }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = verticalPadding)
+    ) {
+        Image(
+            painter = painterResource(id = content.illustration),
+            contentDescription = "Result Illustration",
+            modifier = Modifier.size(content.illustrationSize)
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Text(
+            text = stringResource(content.heading),
+            style = body18Medium().copy(
+                color = Color(0xFF3D392E),
+                fontSize = 20.sp,
+                lineHeight = 28.sp,
+                lineHeightStyle = FIGMA_LINE_HEIGHT,
+                fontWeight = FontWeight.Medium
+            ),
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Text(
+            text = stringResource(content.description),
+            style = body18Medium().copy(
+                color = Color(0xAB3D392E),
+                fontWeight = FontWeight.Normal,
+                lineHeight = 25.sp,
+                lineHeightStyle = FIGMA_LINE_HEIGHT,
+                fontSize = 18.sp,
+            ),
+            textAlign = TextAlign.Center,
+            modifier = Modifier.widthIn(max = descriptionWidth)
+        )
+    }
+}
+
+@Composable
+private fun DetectedLesions(
+    isSuspicious: Boolean,
+    images: List<String>,
+    onImageClick: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 16.dp, bottom = 8.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.ai_detected_lesions),
+            style = body18Medium().copy(
+                color = Color(0xAB2F363D),
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                lineHeightStyle = FIGMA_LINE_HEIGHT,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 0.8.sp
+            ),
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+        )
+
+        if (isSuspicious && images.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(images, key = { it }) { imagePath ->
+                    Box(
+                        modifier = Modifier
+                            .size(width = 264.dp, height = 237.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.White)
+                            .clickable { onImageClick(imagePath) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LocalGlideImage(
+                            path = imagePath,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+        } else if (!isSuspicious) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .heightIn(min = 56.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.White.copy(alpha = 0.64f)),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Text(
+                    text = stringResource(R.string.no_lesions_found),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = body18Medium().copy(
+                        color = Color(0xFF3D392E),
+                        fontSize = 18.sp
+                    )
+                )
+            }
+        } else {
+            // Suspicious but no images found
+            Text(
+                text = "No images available",
+                color = Color.Gray,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+            )
+        }
+    }
+}
+
+/**
+ * The fixed buttons at the bottom. They grow, never clip, when a label needs more than 48 dp, and
+ * stack when the two labels do not fit next to each other (narrow screen, large text).
+ */
+@Composable
+private fun ResultActions(isSuspicious: Boolean, onClose: () -> Unit, onRefer: () -> Unit) {
+    val labelStyle = body18Medium().copy(
+        letterSpacing = if (isSuspicious) 2.25.sp else 1.25.sp,
+        fontSize = 16.sp
+    )
+    val labelPadding = PaddingValues(8.dp)
+    val complete: @Composable (Modifier) -> Unit = { modifier ->
+        Button(
+            onClick = onClose,
+            modifier = modifier.heightIn(min = 48.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor),
+            shape = RoundedCornerShape(2.dp),
+            contentPadding = labelPadding
+        ) {
+            Text(
+                text = stringResource(R.string.done_upper),
+                style = labelStyle.copy(color = WHITE),
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+    if (isSuspicious) {
+        complete(Modifier.fillMaxWidth().padding(16.dp))
+        return
+    }
+
+    val refer: @Composable (Modifier) -> Unit = { modifier ->
+        OutlinedButton(
+            onClick = onRefer,
+            modifier = modifier.heightIn(min = 48.dp),
+            shape = RoundedCornerShape(2.dp),
+            colors = ButtonDefaults.outlinedButtonColors(containerColor = Color.White),
+            border = BorderStroke(1.dp, PrimaryColor),
+            contentPadding = labelPadding
+        ) {
+            Text(
+                text = stringResource(R.string.refer_case),
+                style = labelStyle.copy(color = PrimaryColor),
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+    val measurer = rememberTextMeasurer()
+    val widestLabel =
+        maxOf(
+            measurer.measure(stringResource(R.string.refer_case), labelStyle).size.width,
+            measurer.measure(stringResource(R.string.done_upper), labelStyle).size.width,
+        )
+    val buttonWidth = with(LocalDensity.current) { widestLabel.toDp() } + 16.dp
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+        if (buttonWidth * 2 + 16.dp <= maxWidth) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                refer(Modifier.weight(1f))
+                complete(Modifier.weight(1f))
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                refer(Modifier.fillMaxWidth())
+                complete(Modifier.fillMaxWidth())
+            }
+        }
     }
 }
 

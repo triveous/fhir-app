@@ -332,7 +332,7 @@
 
     <string name="ai_result_title">AI का परिणाम</string>
     <string name="suspicious_result">दंत चिकित्सक के पास रेफर करें</string>
-    <string name="suspicious_result_desc">AI के अनुसार रेफर करने की सलाह है। \nकोई संदेह हो तो अपने सुपरवाइजर से बात करें।</string>
+    <string name="suspicious_result_desc">AI के अनुसार रेफर करने की सलाह है। कोई संदेह हो तो अपने सुपरवाइजर से बात करें।</string>
     <string name="nonsuspicious_result">रेफर करने की जरूरत नहीं है</string>
     <string name="nonsuspicious_result_desc">AI के अनुसार रेफर करने की जरूरत नहीं है। अगर घाव दिखाई दे, तो मामला को रेफर करें।</string>
     <string name="ai_detected_lesions">AI द्वारा पहचाने गए घाव</string>
@@ -343,8 +343,8 @@
     <string name="ai_class_high_risk_suspicious">अधिक जोखिम वाला संदिग्ध</string>
     <string name="ai_result_low_risk">कम जोखिम: दंत चिकित्सक के पास रेफर करें</string>
     <string name="ai_result_low_risk_desc">AI को कम जोखिम के लक्षण मिले हैं और रेफर करने की सलाह है। कोई संदेह हो तो अपने सुपरवाइजर से बात करें।</string>
-    <string name="ai_result_high_risk">अधिक जोखिम: दंत चिकित्सक के पास रेफर करें</string>
-    <string name="ai_result_high_risk_desc">AI को अधिक जोखिम के लक्षण मिले हैं और रेफर करने की सलाह है। कोई संदेह हो तो अपने सुपरवाइजर से बात करें।</string>
+    <string name="ai_result_high_risk">तुरंत दंत चिकित्सक के पास रेफर करें</string>
+    <string name="ai_result_high_risk_desc">AI के अनुसार रेफर करने की सलाह है। कोई संदेह हो तो अपने सुपरवाइजर से बात करें।</string>
     <string name="refer_case">फिर भी रेफर करें</string>
     <string name="done_upper">आगे बढ़ें</string>
 
