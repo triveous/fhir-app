@@ -340,12 +340,12 @@
     <string name="ai_class_non_suspicious">Non-suspicious</string>
     <string name="ai_class_low_risk_suspicious">Low-risk suspicious</string>
     <string name="ai_class_high_risk_suspicious">High-risk suspicious</string>
-    <string name="ai_result_low_risk">Low risk: refer to a dentist</string>
-    <string name="ai_result_low_risk_desc">AI found low-risk signs and recommends referral. If in doubt, talk to your supervisor.</string>
     <string name="ai_result_high_risk">Urgently refer to a dentist</string>
     <string name="ai_result_high_risk_desc">AI recommends referral. In case of doubt, talk to your supervisor.</string>
     <string name="refer_case">STILL REFER?</string>
     <string name="done_upper">COMPLETE</string>
+    <string name="ai_result_refer_case">REFER CASE</string>
+    <string name="ai_result_done">DONE</string>
 
     <!-- App update prompt -->
     <string name="app_update_available_title">Update app</string>

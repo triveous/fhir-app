@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -173,7 +174,12 @@ class AIResultActivity : ComponentActivity() {
     }
 }
 
-/** Background, texts and illustration of each result screen. */
+/**
+ * Background, texts, illustration and buttons of each result screen.
+ *
+ * @property showsLesions false when the screen has no "AI-detected lesions" section; the summary
+ *   is then centred in the space above the buttons.
+ */
 private data class ResultScreenContent(
     val background: Color,
     @androidx.annotation.StringRes val heading: Int,
@@ -181,6 +187,9 @@ private data class ResultScreenContent(
     @androidx.annotation.DrawableRes val illustration: Int,
     val illustrationSize: Dp = 120.dp,
     val maxPadding: Dp = 48.dp,
+    val showsLesions: Boolean = true,
+    @androidx.annotation.StringRes val referLabel: Int = R.string.refer_case,
+    @androidx.annotation.StringRes val doneLabel: Int = R.string.done_upper,
 )
 
 private fun ResultScreenStyle.content(): ResultScreenContent =
@@ -192,20 +201,35 @@ private fun ResultScreenStyle.content(): ResultScreenContent =
                 R.string.suspicious_result_desc,
                 R.drawable.positive_sign,
             )
-        ResultScreenStyle.LEGACY_NON_SUSPICIOUS,
-        ResultScreenStyle.BLUE ->
+        ResultScreenStyle.LEGACY_NON_SUSPICIOUS ->
             ResultScreenContent(
                 LighterBlue,
                 R.string.nonsuspicious_result,
                 R.string.nonsuspicious_result_desc,
                 R.drawable.negative_sign,
             )
+        // Figma "AI Result / 3 class / 2": no lesion section, REFER CASE + DONE.
+        ResultScreenStyle.BLUE ->
+            ResultScreenContent(
+                LighterBlue,
+                R.string.nonsuspicious_result,
+                R.string.nonsuspicious_result_desc,
+                R.drawable.negative_sign,
+                illustrationSize = 100.dp,
+                maxPadding = 64.dp,
+                showsLesions = false,
+                referLabel = R.string.ai_result_refer_case,
+                doneLabel = R.string.ai_result_done,
+            )
+        // Figma "AI Result / 3 class / 3": the high-risk layout in the legacy suspicious colours.
         ResultScreenStyle.ORANGE ->
             ResultScreenContent(
-                Colors.RESULT_ORANGE,
-                R.string.ai_result_low_risk,
-                R.string.ai_result_low_risk_desc,
+                Colors.CORNSILK,
+                R.string.suspicious_result,
+                R.string.suspicious_result_desc,
                 R.drawable.positive_sign,
+                illustrationSize = 100.dp,
+                maxPadding = 64.dp,
             )
         ResultScreenStyle.RED ->
             ResultScreenContent(
@@ -223,6 +247,21 @@ private val SECTION_GAPS = 48.dp
 
 /** How much of the lesion photos shows above the buttons on the 360 x 640 dp Figma frame. */
 private val LESION_PHOTO_PEEK = 102.dp
+
+/**
+ * Without a lesion section Figma sets the summary 26 dp above the centre of the space above the
+ * buttons (128 dp above, 154 dp below on the 360 x 640 dp frame).
+ */
+private val SUMMARY_ABOVE_CENTRE = 26.dp
+
+/** Lesion photo frame, 264 x 237 dp in Figma. */
+private const val LESION_PHOTO_ASPECT_RATIO = 264f / 237f
+
+/** Widest a lone lesion photo grows on large screens. */
+private val SINGLE_LESION_PHOTO_MAX_WIDTH = 480.dp
+
+/** Test tag of each lesion photo. */
+internal const val LESION_PHOTO_TAG = "ai_result_lesion_photo"
 
 /** Full line height on every line, as Figma lays text out (Compose trims the first and last). */
 private val FIGMA_LINE_HEIGHT =
@@ -299,18 +338,29 @@ fun AIResultScreen(
                     .verticalScroll(rememberScrollState())
                     .heightIn(min = maxHeight),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceBetween
+                verticalArrangement =
+                    if (content.showsLesions) Arrangement.SpaceBetween else Arrangement.Center
             ) {
-                ResultSummary(content = content, verticalPadding = summaryPadding)
-                DetectedLesions(
-                    isSuspicious = isSuspicious,
-                    images = displayableSuspiciousImages,
-                    onImageClick = { fullScreenImageUrl = it }
-                )
+                if (content.showsLesions) {
+                    ResultSummary(content = content, top = summaryPadding, bottom = summaryPadding)
+                    DetectedLesions(
+                        isSuspicious = isSuspicious,
+                        images = displayableSuspiciousImages,
+                        onImageClick = { fullScreenImageUrl = it }
+                    )
+                } else {
+                    ResultSummary(content = content, top = 16.dp, bottom = 16.dp + SUMMARY_ABOVE_CENTRE)
+                }
             }
         }
 
-        ResultActions(isSuspicious = isSuspicious, onClose = onClose, onRefer = onRefer)
+        ResultActions(
+            isSuspicious = isSuspicious,
+            referLabel = stringResource(content.referLabel),
+            doneLabel = stringResource(content.doneLabel),
+            onClose = onClose,
+            onRefer = onRefer
+        )
     }
 
     // Full Screen Overlay
@@ -324,14 +374,15 @@ fun AIResultScreen(
 
 /** Illustration, heading and description. */
 @Composable
-private fun ResultSummary(content: ResultScreenContent, verticalPadding: Dp) {
+private fun ResultSummary(content: ResultScreenContent, top: Dp, bottom: Dp) {
     // Grows with the user's font size so the lines break the same way until the screen edge.
     val descriptionWidth = with(LocalDensity.current) { 264.sp.toDp() }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = verticalPadding)
+            .padding(horizontal = 16.dp)
+            .padding(top = top, bottom = bottom)
     ) {
         Image(
             painter = painterResource(id = content.illustration),
@@ -394,26 +445,31 @@ private fun DetectedLesions(
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
         )
 
-        if (isSuspicious && images.isNotEmpty()) {
+        if (isSuspicious && images.size == 1) {
+            // A lone photo spans the width (same frame shape, so it is cropped, never stretched)
+            // instead of sitting at the start of an otherwise empty row.
+            LesionPhoto(
+                path = images.single(),
+                onClick = onImageClick,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(horizontal = 16.dp)
+                    .widthIn(max = SINGLE_LESION_PHOTO_MAX_WIDTH)
+                    .fillMaxWidth()
+                    .aspectRatio(LESION_PHOTO_ASPECT_RATIO)
+            )
+        } else if (isSuspicious && images.isNotEmpty()) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 items(images, key = { it }) { imagePath ->
-                    Box(
-                        modifier = Modifier
-                            .size(width = 264.dp, height = 237.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.White)
-                            .clickable { onImageClick(imagePath) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        LocalGlideImage(
-                            path = imagePath,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
+                    LesionPhoto(
+                        path = imagePath,
+                        onClick = onImageClick,
+                        modifier = Modifier.size(width = 264.dp, height = 237.dp)
+                    )
                 }
             }
         } else if (!isSuspicious) {
@@ -446,12 +502,32 @@ private fun DetectedLesions(
     }
 }
 
+@Composable
+private fun LesionPhoto(path: String, onClick: (String) -> Unit, modifier: Modifier) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color.White)
+            .clickable { onClick(path) }
+            .testTag(LESION_PHOTO_TAG),
+        contentAlignment = Alignment.Center
+    ) {
+        LocalGlideImage(path = path, modifier = Modifier.fillMaxSize())
+    }
+}
+
 /**
  * The fixed buttons at the bottom. They grow, never clip, when a label needs more than 48 dp, and
  * stack when the two labels do not fit next to each other (narrow screen, large text).
  */
 @Composable
-private fun ResultActions(isSuspicious: Boolean, onClose: () -> Unit, onRefer: () -> Unit) {
+private fun ResultActions(
+    isSuspicious: Boolean,
+    referLabel: String,
+    doneLabel: String,
+    onClose: () -> Unit,
+    onRefer: () -> Unit
+) {
     val labelStyle = body18Medium().copy(
         letterSpacing = if (isSuspicious) 2.25.sp else 1.25.sp,
         fontSize = 16.sp
@@ -466,7 +542,7 @@ private fun ResultActions(isSuspicious: Boolean, onClose: () -> Unit, onRefer: (
             contentPadding = labelPadding
         ) {
             Text(
-                text = stringResource(R.string.done_upper),
+                text = doneLabel,
                 style = labelStyle.copy(color = WHITE),
                 textAlign = TextAlign.Center
             )
@@ -487,7 +563,7 @@ private fun ResultActions(isSuspicious: Boolean, onClose: () -> Unit, onRefer: (
             contentPadding = labelPadding
         ) {
             Text(
-                text = stringResource(R.string.refer_case),
+                text = referLabel,
                 style = labelStyle.copy(color = PrimaryColor),
                 textAlign = TextAlign.Center
             )
@@ -496,8 +572,8 @@ private fun ResultActions(isSuspicious: Boolean, onClose: () -> Unit, onRefer: (
     val measurer = rememberTextMeasurer()
     val widestLabel =
         maxOf(
-            measurer.measure(stringResource(R.string.refer_case), labelStyle).size.width,
-            measurer.measure(stringResource(R.string.done_upper), labelStyle).size.width,
+            measurer.measure(referLabel, labelStyle).size.width,
+            measurer.measure(doneLabel, labelStyle).size.width,
         )
     val buttonWidth = with(LocalDensity.current) { widestLabel.toDp() } + 16.dp
     BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
