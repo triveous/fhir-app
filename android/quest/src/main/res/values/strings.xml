@@ -28,6 +28,10 @@
     <string name="upload_failed">Upload failed</string>
     <string name="image_capture_failed">Image capture failed</string>
     <string name="processing_image">Processing image…</string>
+    <string name="camera_zoom_1x" translatable="false">1x</string>
+    <string name="camera_zoom_2x" translatable="false">2x</string>
+    <string name="camera_zoom_3x" translatable="false">3x</string>
+    <string name="camera_zoom_level_description">Zoom %1$s</string>
     <string name="upload_file">Upload File</string>
     <string name="upload_photo">Upload Photo</string>
     <string name="upload_video">Upload Video</string>

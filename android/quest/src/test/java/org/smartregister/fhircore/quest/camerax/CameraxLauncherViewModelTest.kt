@@ -74,7 +74,8 @@ class CameraxLauncherViewModelTest {
         assertFalse(state.shutterEnabled)
         assertFalse(state.isCapturing)
         assertFalse(state.flashOn)
-        assertFalse(state.zoomIndicatorVisible)
+        assertEquals(1f, state.zoomRatio)
+        assertEquals(listOf(1f, 2f, 3f), state.availableZoomRatios)
         assertNull(state.capturedFilePath)
     }
 
@@ -167,13 +168,75 @@ class CameraxLauncherViewModelTest {
         assertFalse(viewModel.uiState.value.flashOn)
     }
 
+    // ───────────────────────────── fixed zoom levels ─────────────────────────────
+
     @Test
-    fun toggleZoomIndicatorFlipsVisibility() {
-        assertFalse(viewModel.uiState.value.zoomIndicatorVisible)
-        viewModel.toggleZoomIndicator()
-        assertTrue(viewModel.uiState.value.zoomIndicatorVisible)
-        viewModel.toggleZoomIndicator()
-        assertFalse(viewModel.uiState.value.zoomIndicatorVisible)
+    fun selectZoomRatioSwitchesBetweenFixedLevels() {
+        assertTrue(viewModel.selectZoomRatio(2f))
+        assertEquals(2f, viewModel.uiState.value.zoomRatio)
+        assertTrue(viewModel.selectZoomRatio(3f))
+        assertEquals(3f, viewModel.uiState.value.zoomRatio)
+        assertTrue(viewModel.selectZoomRatio(1f))
+        assertEquals(1f, viewModel.uiState.value.zoomRatio)
+    }
+
+    @Test
+    fun selectZoomRatioRejectsNonFixedAndUnchangedLevels() {
+        assertFalse(viewModel.selectZoomRatio(1.5f))
+        assertFalse(viewModel.selectZoomRatio(4f))
+        // Re-tapping the selected level is a no-op (no haptic / no camera call).
+        assertFalse(viewModel.selectZoomRatio(1f))
+        assertEquals(1f, viewModel.uiState.value.zoomRatio)
+    }
+
+    @Test
+    fun selectZoomRatioIgnoredWhileCapturingOrPreviewing() {
+        viewModel.onCameraBound()
+        viewModel.beginCapture()
+        assertFalse(viewModel.selectZoomRatio(2f))
+        viewModel.onCaptureSaved("/tmp/x.jpeg")
+        assertFalse(viewModel.selectZoomRatio(2f))
+        assertEquals(1f, viewModel.uiState.value.zoomRatio)
+    }
+
+    @Test
+    fun zoomLevelIsRetainedAcrossRetake() {
+        viewModel.onCameraBound()
+        viewModel.selectZoomRatio(2f)
+        viewModel.beginCapture()
+        viewModel.onCaptureSaved("/tmp/x.jpeg")
+        viewModel.onRetake()
+        assertEquals(2f, viewModel.uiState.value.zoomRatio)
+    }
+
+    @Test
+    fun zoomRangeKeepsAllLevelsOnDigitalZoomDevices() {
+        // e.g. Moto g45: digital-only zoom, max well above 3x.
+        viewModel.onZoomRangeAvailable(maxZoomRatio = 8f)
+        assertEquals(listOf(1f, 2f, 3f), viewModel.uiState.value.availableZoomRatios)
+        // HAL float noise on a nominal 3x max must not drop the 3x level.
+        viewModel.onZoomRangeAvailable(maxZoomRatio = 2.9999f)
+        assertEquals(listOf(1f, 2f, 3f), viewModel.uiState.value.availableZoomRatios)
+    }
+
+    @Test
+    fun zoomRangeDropsUnreachableLevelsAndFallsBackTo1x() {
+        viewModel.selectZoomRatio(3f)
+        viewModel.onZoomRangeAvailable(maxZoomRatio = 2.5f)
+        assertEquals(listOf(1f, 2f), viewModel.uiState.value.availableZoomRatios)
+        assertEquals(1f, viewModel.uiState.value.zoomRatio)
+        assertFalse(viewModel.selectZoomRatio(3f))
+
+        // A camera with no zoom at all only offers 1x.
+        viewModel.onZoomRangeAvailable(maxZoomRatio = 1f)
+        assertEquals(listOf(1f), viewModel.uiState.value.availableZoomRatios)
+    }
+
+    @Test
+    fun zoomRangeKeepsSelectedLevelWhenStillReachable() {
+        viewModel.selectZoomRatio(2f)
+        viewModel.onZoomRangeAvailable(maxZoomRatio = 10f)
+        assertEquals(2f, viewModel.uiState.value.zoomRatio)
     }
 
     @Test

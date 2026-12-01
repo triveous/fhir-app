@@ -34,7 +34,14 @@ data class CameraUiState(
     val shutterEnabled: Boolean = false,
     val isCapturing: Boolean = false,
     val flashOn: Boolean = false,
-    val zoomIndicatorVisible: Boolean = false,
+    /**
+     * The selected fixed zoom level (one of [CameraxLauncherViewModel.ZOOM_LEVELS]). Zoom is only
+     * changed through the 1x / 2x / 3x control; pinch-to-zoom is disabled so captures use a
+     * consistent magnification. Starts at 1x for every new photo and is kept across a retake.
+     */
+    val zoomRatio: Float = CameraxLauncherViewModel.DEFAULT_ZOOM_RATIO,
+    /** The fixed zoom levels this camera can actually reach (levels above its max are dropped). */
+    val availableZoomRatios: List<Float> = CameraxLauncherViewModel.ZOOM_LEVELS,
     val capturedFilePath: String? = null,
     // Incremented whenever the captured file is rotated in place on the preview screen so the
     // Fragment knows to reload the same path without hitting a stale Glide cache entry.
@@ -190,7 +197,11 @@ constructor(
         _uiState.update { it.copy(isCapturing = false, shutterEnabled = true) }
     }
 
-    /** User chose to retake; return to capture mode. Shutter is re-enabled on the next bind. */
+    /**
+     * User chose to retake; return to capture mode. Shutter is re-enabled on the next bind. The
+     * selected zoom level is deliberately kept, so the retake is framed the same way as the photo
+     * it replaces; a new photo (a new camera dialog) always starts at 1x.
+     */
     fun onRetake() {
         ScreeningTimer.incrementRetake(screeningId)
         captureOrientationMetadata = null
@@ -212,8 +223,35 @@ constructor(
         _uiState.update { it.copy(flashOn = !it.flashOn) }
     }
 
-    fun toggleZoomIndicator() {
-        _uiState.update { it.copy(zoomIndicatorVisible = !it.zoomIndicatorVisible) }
+    /**
+     * User picked a fixed zoom level. Ignored while not on the live preview or while a capture is
+     * in flight (so the photo being taken can't change magnification mid-capture), and for levels
+     * this camera can't reach.
+     *
+     * @return true if the selection changed (the Fragment uses this for haptic feedback).
+     */
+    fun selectZoomRatio(ratio: Float): Boolean {
+        val state = _uiState.value
+        if (state.mode != CameraMode.CAPTURE || state.isCapturing) return false
+        if (ratio !in state.availableZoomRatios || ratio == state.zoomRatio) return false
+        _uiState.update { it.copy(zoomRatio = ratio) }
+        return true
+    }
+
+    /**
+     * The bound camera reported its zoom range. Keeps only the fixed levels it can reach; 1x is
+     * always offered. Digital-only zoom (e.g. Moto g45) reports a max well above 3x, so all three
+     * levels stay. If the selected level is no longer reachable, fall back to 1x.
+     */
+    fun onZoomRangeAvailable(maxZoomRatio: Float) {
+        val available =
+            ZOOM_LEVELS.filter { it == DEFAULT_ZOOM_RATIO || it <= maxZoomRatio + ZOOM_RATIO_TOLERANCE }
+        _uiState.update {
+            it.copy(
+                availableZoomRatios = available,
+                zoomRatio = if (it.zoomRatio in available) it.zoomRatio else DEFAULT_ZOOM_RATIO,
+            )
+        }
     }
 
     /** Submit tapped: the photo is being processed/saved. Blocks re-submits and shows progress. */
@@ -338,6 +376,14 @@ constructor(
     }
 
     companion object {
+        const val DEFAULT_ZOOM_RATIO = 1f
+
+        /** The only zoom levels offered on the camera screen. */
+        val ZOOM_LEVELS: List<Float> = listOf(DEFAULT_ZOOM_RATIO, 2f, 3f)
+
+        // Some HALs report a max like 2.9999 for a nominal 3x; don't drop the level over float noise.
+        private const val ZOOM_RATIO_TOLERANCE = 0.01f
+
         /**
          * Each member's result from the camera result's string [extras], as (URL it is saved under
          * on the QuestionnaireResponse answer, value), in model and member order with prediction

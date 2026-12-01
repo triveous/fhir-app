@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Translucent pill behind the fixed 1x / 2x / 3x zoom chips on the camera screen. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/camera_zoom_pill_background" />
+    <corners android:radius="24dp" />
+</shape>

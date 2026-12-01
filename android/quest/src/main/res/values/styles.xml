@@ -18,10 +18,28 @@
 
     </style>
 
-    <declare-styleable name="CustomSeekBar">
-        <attr name="measuringTapeDrawable" format="reference" />
-    </declare-styleable>
 
+    <!-- One fixed zoom level chip on the camera screen (1x / 2x / 3x). 44dp keeps a comfortable
+         touch target; the selected state (filled circle + dark bold text) comes from the
+         background/text selectors and CameraxLauncherFragment.renderZoomLevels. Text auto-sizes
+         down so large system font scales still fit inside the circle. -->
+    <style name="CameraZoomChip">
+        <item name="android:layout_width">44dp</item>
+        <item name="android:layout_height">44dp</item>
+        <item name="android:background">@drawable/bg_camera_zoom_chip</item>
+        <item name="android:clickable">true</item>
+        <item name="android:focusable">true</item>
+        <item name="android:gravity">center</item>
+        <item name="android:includeFontPadding">false</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:padding">10dp</item>
+        <item name="android:textColor">@color/camera_zoom_chip_text</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="autoSizeTextType">uniform</item>
+        <item name="autoSizeMinTextSize">8sp</item>
+        <item name="autoSizeMaxTextSize">13sp</item>
+    </style>
 
     <style name="Theme.MyQuestionnaire2" parent="Theme.Questionnaire">
         <item name="questionnaireRadioButtonStyle">

@@ -204,34 +204,10 @@
         android:layout_gravity="bottom">
 
         <LinearLayout
-            android:id="@+id/zoomIndicatorll"
-            android:layout_width="match_parent"
-            android:layout_gravity="center"
-            android:visibility="gone"
-            android:gravity="center"
-            android:padding="@dimen/spacing_8"
-            android:layout_marginBottom="@dimen/spacing_16"
-            android:background="@color/translucent_background"
-            android:layout_height="wrap_content">
-
-            <org.smartregister.fhircore.quest.camerax.CustomSeekBar
-                android:id="@+id/zoomSeekBar"
-                android:layout_width="200dp"
-                android:layout_height="36dp"
-                android:elevation="@dimen/spacing_8"
-                android:padding="@dimen/spacing_8"
-                android:layout_gravity="center"
-                app:layout_constraintBottom_toBottomOf="@+id/cameraGrid"
-                app:measuringTapeDrawable="@drawable/zoom_indicator" />
-
-        </LinearLayout>
-
-        <LinearLayout
             android:layout_width="match_parent"
             android:orientation="horizontal"
             android:layout_marginBottom="36dp"
             android:gravity="center"
-            android:weightSum="3"
             android:layout_marginTop="@dimen/spacing_8"
             android:layout_height="wrap_content">
 
@@ -251,19 +227,34 @@
 
             </LinearLayout>
 
+            <!-- Fixed zoom levels (1x / 2x / 3x), always visible, in the slot the old zoom button
+                 used. Zoom can only be changed here: pinch-to-zoom on the preview is disabled so
+                 every capture uses one of three consistent levels. Levels the camera can't reach
+                 are hidden at runtime (CameraxLauncherFragment.renderZoomLevels). -->
             <LinearLayout
-                android:layout_width="0dp"
-                android:layout_weight="1"
+                android:id="@+id/zoomLevelsGroup"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:background="@drawable/bg_camera_zoom_levels"
                 android:gravity="center"
-                android:layout_height="match_parent">
+                android:orientation="horizontal"
+                android:padding="2dp">
 
-                <androidx.appcompat.widget.AppCompatImageView
-                    android:id="@+id/zoomIv"
-                    android:layout_width="24dp"
-                    android:layout_height="24dp"
-                    android:layout_gravity="center"
-                    android:background="@null"
-                    android:src="@drawable/ic_zoom_in" />
+                <androidx.appcompat.widget.AppCompatTextView
+                    android:id="@+id/zoom1x"
+                    style="@style/CameraZoomChip"
+                    android:text="@string/camera_zoom_1x" />
+
+                <androidx.appcompat.widget.AppCompatTextView
+                    android:id="@+id/zoom2x"
+                    style="@style/CameraZoomChip"
+                    android:text="@string/camera_zoom_2x" />
+
+                <androidx.appcompat.widget.AppCompatTextView
+                    android:id="@+id/zoom3x"
+                    style="@style/CameraZoomChip"
+                    android:text="@string/camera_zoom_3x" />
 
             </LinearLayout>
 

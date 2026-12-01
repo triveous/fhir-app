@@ -42,6 +42,10 @@
     <color name="scrim_color">#52000000</color>
     <color name="translucent_background">#52000000</color>
 
+    <!-- Camera screen fixed zoom level control (1x / 2x / 3x). -->
+    <color name="camera_zoom_pill_background">#66000000</color>
+    <color name="camera_zoom_chip_pressed">#40FFFFFF</color>
+
     <color name="search_query_highlight">#52FFC800</color>
 
     <!--Task bottomsheet colors-->

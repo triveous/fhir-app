@@ -5,15 +5,16 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import android.util.Rational
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
@@ -23,7 +24,6 @@ import android.media.MediaActionSound
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -128,7 +128,6 @@ class CameraxLauncherFragment : DialogFragment() {
     private lateinit var captureProgress: ProgressBar
     private lateinit var captureFlashOverlay: View
     private lateinit var processingOverlay: View
-    private lateinit var zoomIv: AppCompatImageView
     private lateinit var flashButton: AppCompatImageButton
     private lateinit var closeCameraIB: AppCompatImageView
     private lateinit var previewView: PreviewView
@@ -138,20 +137,25 @@ class CameraxLauncherFragment : DialogFragment() {
     private lateinit var previewViewImageLay: ConstraintLayout
     private lateinit var retakeButton: LinearLayout
     private lateinit var rotateButton: LinearLayout
-    private lateinit var zoomIndicatorll: LinearLayout
     private lateinit var selectButton: LinearLayout
     private lateinit var cameraControlsll: LinearLayout
     private lateinit var previewImage: ZoomableImageView
     private lateinit var cameraGrid: CustomGraphic
     private lateinit var tiltHintTv: TextView
     private lateinit var aspectRatioButton: AppCompatImageButton
-    private lateinit var scaleGestureDetector: ScaleGestureDetector
     private lateinit var tapGestureDetector: GestureDetector
     private lateinit var focusRing: AppCompatImageView
     private val hideFocusRingRunnable = Runnable { hideFocusIndicator() }
     private lateinit var cameraControl: CameraControl
     private lateinit var cameraInfo: CameraInfo
-    private lateinit var zoomSeekBar: CustomSeekBar
+    private lateinit var zoomLevelsGroup: View
+    // Fixed zoom level -> its chip (1x / 2x / 3x), in display order.
+    private lateinit var zoomChips: List<Pair<Float, TextView>>
+
+    // Zoom ratio last sent to the currently bound camera. Reset on every (re)bind so the selected
+    // level is re-applied to the new camera session; avoids re-sending it on every state emission.
+    private var appliedZoomRatio: Float? = null
+    private val zoomChipTypeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
     // Tracks the physical phone hold (0/90/180/270°) and roll tilt while the camera is active so
     // ImageCapture.targetRotation and the live horizon level match how the worker holds the phone
@@ -228,20 +232,23 @@ class CameraxLauncherFragment : DialogFragment() {
         flashButton = view.findViewById(R.id.flashButton)
         closeCameraIB = view.findViewById(R.id.closeCameraIB)
         captureButton = view.findViewById(R.id.captureButton)
-        zoomIv = view.findViewById(R.id.zoomIv)
 
         cameraPreviewViewLay = view.findViewById(R.id.camera_preview_fl)
         previewViewImageLay = view.findViewById(R.id.photo_preview_cl)
         retakeButton = view.findViewById(R.id.retake_ll)
         rotateButton = view.findViewById(R.id.rotate_ll)
-        zoomIndicatorll = view.findViewById(R.id.zoomIndicatorll)
         selectButton = view.findViewById(R.id.done_ll)
         cameraControlsll = view.findViewById(R.id.cameraControlsll)
         previewImage = view.findViewById(R.id.previewImage)
         cameraGrid = view.findViewById(R.id.cameraGrid)
         tiltHintTv = view.findViewById(R.id.tiltHintTv)
         aspectRatioButton = view.findViewById(R.id.aspectRatio)
-        zoomSeekBar = view.findViewById(R.id.zoomSeekBar)
+        zoomLevelsGroup = view.findViewById(R.id.zoomLevelsGroup)
+        zoomChips = listOf(
+            1f to view.findViewById<TextView>(R.id.zoom1x),
+            2f to view.findViewById<TextView>(R.id.zoom2x),
+            3f to view.findViewById<TextView>(R.id.zoom3x),
+        )
         captureProgress = view.findViewById(R.id.captureProgress)
         captureFlashOverlay = view.findViewById(R.id.captureFlashOverlay)
         processingOverlay = view.findViewById(R.id.processingOverlay)
@@ -285,8 +292,15 @@ class CameraxLauncherFragment : DialogFragment() {
             dismiss()
         }
 
-        zoomIv.setOnClickListener {
-            cameraxViewModel.toggleZoomIndicator()
+        zoomChips.forEach { (ratio, chip) ->
+            chip.contentDescription = getString(R.string.camera_zoom_level_description, chip.text)
+            chip.setOnClickListener {
+                // The ViewModel ignores taps mid-capture / for unreachable levels; only give haptic
+                // feedback when the level actually changed. render() applies it to the camera.
+                if (cameraxViewModel.selectZoomRatio(ratio)) {
+                    it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+            }
         }
 
         flashButton.setOnClickListener {
@@ -310,19 +324,11 @@ class CameraxLauncherFragment : DialogFragment() {
             checkPermissionAndStartCamera()
         }
 
-        scaleGestureDetector = ScaleGestureDetector(requireContext(), object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                // Guard: a pinch can arrive before the camera is bound.
-                if (!::cameraControl.isInitialized || !::cameraInfo.isInitialized) return false
-                val zoomRatio = cameraInfo.zoomState.value?.zoomRatio ?: 1f
-                val scaleFactor = detector.scaleFactor
-                cameraControl.setZoomRatio(zoomRatio * scaleFactor)
-                return true
-            }
-        })
-
-        // Single-tap (one finger, no real movement) = tap-to-focus. Kept separate from the pinch
-        // detector so zoom and focus no longer fight over previewView's touch listener.
+        // Single-tap (one finger, no real movement) = tap-to-focus. Pinch-to-zoom is intentionally
+        // NOT handled: zoom is only changed via the fixed 1x / 2x / 3x control so captures use a
+        // consistent magnification and an accidental two-finger touch can't change it.
+        // GestureDetector cancels the tap when a second finger goes down, so a two-finger touch
+        // doesn't trigger focus either.
         tapGestureDetector = GestureDetector(requireContext(), object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapUp(e: MotionEvent): Boolean {
                 focusOnTap(e.x, e.y)
@@ -331,11 +337,7 @@ class CameraxLauncherFragment : DialogFragment() {
         })
 
         previewView.setOnTouchListener { v, event ->
-            scaleGestureDetector.onTouchEvent(event)
-            // Don't treat the end of a pinch as a focus tap.
-            if (!scaleGestureDetector.isInProgress) {
-                tapGestureDetector.onTouchEvent(event)
-            }
+            tapGestureDetector.onTouchEvent(event)
             if (event.action == MotionEvent.ACTION_UP) v.performClick()
             true
         }
@@ -403,7 +405,8 @@ class CameraxLauncherFragment : DialogFragment() {
         // user gets clear feedback and cannot submit again (the overlay swallows taps).
         processingOverlay.visibility = if (state.isProcessing) View.VISIBLE else View.GONE
 
-        zoomIndicatorll.visibility = if (state.zoomIndicatorVisible) View.VISIBLE else View.GONE
+        renderZoomLevels(state)
+        if (inCaptureMode) applyZoomRatio(state.zoomRatio)
 
         val flashDrawable =
             context?.getDrawable(if (state.flashOn) R.drawable.flash_on else R.drawable.flash_off)
@@ -411,6 +414,38 @@ class CameraxLauncherFragment : DialogFragment() {
         if (::cameraControl.isInitialized) {
             cameraControl.enableTorch(state.flashOn)
         }
+    }
+
+    /** Shows the reachable fixed zoom levels and highlights the selected one. */
+    private fun renderZoomLevels(state: CameraUiState) {
+        zoomChips.forEach { (ratio, chip) ->
+            chip.visibility = if (ratio in state.availableZoomRatios) View.VISIBLE else View.GONE
+            val selected = ratio == state.zoomRatio
+            chip.isSelected = selected
+            chip.typeface = if (selected) Typeface.DEFAULT_BOLD else zoomChipTypeface
+        }
+        // A camera that can't zoom at all leaves only 1x: nothing to choose, so hide the control.
+        // INVISIBLE (not GONE) keeps the flash / aspect-ratio buttons exactly where they are.
+        zoomLevelsGroup.visibility =
+            if (state.availableZoomRatios.size > 1) View.VISIBLE else View.INVISIBLE
+    }
+
+    /**
+     * Sends the selected fixed zoom level to the bound camera. Zoom is applied on the camera
+     * itself, so the preview and the saved photo always use the same magnification. Uses
+     * setZoomRatio (not linear zoom) so "1x" really is 1x even on phones whose camera reports a
+     * minimum below 1x (wide-angle); clamped to the camera's range in case it can't reach it.
+     */
+    private fun applyZoomRatio(ratio: Float) {
+        if (!::cameraControl.isInitialized || ratio == appliedZoomRatio) return
+        appliedZoomRatio = ratio
+        val zoomState = if (::cameraInfo.isInitialized) cameraInfo.zoomState.value else null
+        val target =
+            if (zoomState != null) ratio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+            else ratio
+        // Failures (camera closing, superseded by a newer tap) complete the future exceptionally
+        // and are harmless: the next bind resets appliedZoomRatio and re-applies the level.
+        cameraControl.setZoomRatio(target)
     }
 
     /**
@@ -466,7 +501,7 @@ class CameraxLauncherFragment : DialogFragment() {
         if (reading.hold != lastUiHold) {
             lastUiHold = reading.hold
             val targetDeg = reading.hold.uiRotationDeg
-            listOf<View>(flashButton, zoomIv, closeCameraIB, aspectRatioButton, tiltHintTv).forEach { v ->
+            (listOf<View>(flashButton, closeCameraIB, aspectRatioButton, tiltHintTv) + zoomChips.map { it.second }).forEach { v ->
                 val endRotation =
                     CaptureOrientationStateMachine.shortestAnimationTarget(v.rotation, targetDeg)
                 v.animate().rotation(endRotation).setDuration(ICON_ROTATE_ANIM_MS).start()
@@ -544,28 +579,6 @@ class CameraxLauncherFragment : DialogFragment() {
         }
     }
 
-
-    private fun setZoomLevel(zoomRatio: Float) {
-        cameraControl.setLinearZoom(zoomRatio) // 0.0f represents 1x zoom level
-    }
-
-    private fun setupZoomControl() {
-        val maxZoomRatio = cameraInfo.zoomState.value?.maxZoomRatio ?: 1f
-        val minZoomRatio = cameraInfo.zoomState.value?.minZoomRatio ?: 1f
-        zoomSeekBar.max = ((maxZoomRatio - minZoomRatio) * 10).toInt() // Multiplying by 10 to have finer control
-        zoomSeekBar.progress = ((cameraInfo.zoomState.value?.zoomRatio ?: minZoomRatio - minZoomRatio) * 10).toInt()
-
-        zoomSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-
-                val zoomRatio = minZoomRatio + (progress / 10f)
-                cameraControl.setZoomRatio(zoomRatio)
-            }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
-    }
 
     private fun checkPermissionAndStartCamera(){
         if (ContextCompat.checkSelfPermission(
@@ -734,10 +747,15 @@ class CameraxLauncherFragment : DialogFragment() {
                 // re-enables the shutter and turns the torch on; render() applies both. The shutter
                 // and flash click listeners are registered once in onViewCreated().
                 boundImageCapture = imageCapture
-                setZoomLevel(0.0f) //0.0f represents 1x zoom level
-                setupZoomControl()
-                // Tap-to-focus is wired once in onViewCreated via the gesture detector, so it no
-                // longer overwrites the pinch-to-zoom touch listener on every (re)bind.
+                // New camera session: offer only the fixed levels this camera can reach, then
+                // (re)apply the selected level (1x for a new photo, the same level on a retake).
+                // If the zoom range isn't reported yet, keep all three levels on offer.
+                appliedZoomRatio = null
+                cameraInfo.zoomState.value?.let {
+                    cameraxViewModel.onZoomRangeAvailable(it.maxZoomRatio)
+                }
+                applyZoomRatio(cameraxViewModel.uiState.value.zoomRatio)
+                // Tap-to-focus is wired once in onViewCreated via the gesture detector.
                 cameraxViewModel.onCameraBound()
 
             } catch (e: Exception) {
