@@ -25,6 +25,37 @@
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toTopOf="parent" />
 
+        <!-- One-tap 90° rotate pill above Retake/Done so health workers can fix sideways shots
+             (e.g. flat floor-of-mouth/palate capture or reclining patient) without retaking. -->
+        <LinearLayout
+            android:id="@+id/rotate_ll"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginBottom="@dimen/spacing_16"
+            android:background="@drawable/bg_camera_pill"
+            android:clickable="true"
+            android:contentDescription="@string/rotate_photo"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingHorizontal="20dp"
+            app:layout_constraintBottom_toTopOf="@+id/previewControls"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent">
+
+            <TextView
+                android:id="@+id/photo_rotate"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:drawablePadding="@dimen/spacing_8"
+                android:gravity="center"
+                android:text="@string/rotate_photo"
+                android:textColor="@color/white"
+                android:textSize="16sp"
+                app:drawableStartCompat="@drawable/ic_rotate_right" />
+
+        </LinearLayout>
+
         <LinearLayout
             android:id="@+id/previewControls"
             android:layout_width="match_parent"
@@ -132,6 +163,23 @@
                 android:contentDescription="@string/take_photo"
                 android:elevation="@dimen/spacing_16"
                 android:src="@drawable/ic_focus_ring"
+                android:visibility="gone" />
+
+            <!-- Non-blocking hint shown only when the phone is tilted diagonally (>15°) while
+                 not flat, nudging the worker toward a clean cardinal hold without blocking capture. -->
+            <TextView
+                android:id="@+id/tiltHintTv"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|center_horizontal"
+                android:layout_marginTop="@dimen/spacing_16"
+                android:background="@drawable/bg_camera_pill"
+                android:elevation="@dimen/spacing_16"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="6dp"
+                android:text="@string/camera_hold_straight"
+                android:textColor="#FFFFD54F"
+                android:textSize="13sp"
                 android:visibility="gone" />
 
         </FrameLayout>

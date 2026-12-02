@@ -1,0 +1,263 @@
+/*
+ * Copyright 2026 Indian Institute of Science (IISc)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.smartregister.fhircore.quest.camerax
+
+import androidx.exifinterface.media.ExifInterface
+import java.io.File
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.Rect
+import org.opencv.core.Scalar
+import org.opencv.imgcodecs.Imgcodecs
+import org.smartregister.fhircore.quest.util.OpenCVUtils
+
+/**
+ * Unit tests for [CanonicalPhotoOrientation]: pure EXIF-to-pixel transform math plus pixel-level
+ * round-trip verification (when desktop OpenCV is on `java.library.path`).
+ */
+class CanonicalPhotoOrientationTest {
+
+    @get:Rule val tempDir = TemporaryFolder()
+
+    private val jvmExif = CanonicalPhotoOrientation.JpegApp1ExifCodec
+
+    @Test
+    fun transformToCanonicalCoversAllEightExifOrientations() {
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = false, rotateCwDegrees = 0),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_ROTATE_90),
+        )
+        assertTrue(
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_ROTATE_90).isNoOp,
+        )
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = false, rotateCwDegrees = 270),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_NORMAL),
+        )
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = false, rotateCwDegrees = 270),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_UNDEFINED),
+        )
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = false, rotateCwDegrees = 90),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_ROTATE_180),
+        )
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = false, rotateCwDegrees = 180),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_ROTATE_270),
+        )
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = true, rotateCwDegrees = 270),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_FLIP_HORIZONTAL),
+        )
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = true, rotateCwDegrees = 90),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_FLIP_VERTICAL),
+        )
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = true, rotateCwDegrees = 180),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_TRANSPOSE),
+        )
+        assertEquals(
+            CanonicalPhotoOrientation.PixelTransform(flipHorizontal = true, rotateCwDegrees = 0),
+            CanonicalPhotoOrientation.transformToCanonical(ExifInterface.ORIENTATION_TRANSVERSE),
+        )
+    }
+
+    @Test
+    fun portraitExif6FileIsLeftByteIdentical() {
+        assumeOpenCv()
+        val upright = buildFourQuadrantUprightMat()
+        val canonicalRaw = Mat()
+        try {
+            // Moto g34 portrait stores pixels 90° CCW from upright + EXIF 6.
+            Core.rotate(upright, canonicalRaw, Core.ROTATE_90_COUNTERCLOCKWISE)
+            val file = writeJpegWithExif(canonicalRaw, ExifInterface.ORIENTATION_ROTATE_90)
+            val beforeBytes = file.readBytes()
+
+            val result =
+                CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(file, exifCodec = jvmExif)
+
+            assertTrue(result.succeeded)
+            assertFalse(result.wasModified)
+            assertEquals(ExifInterface.ORIENTATION_ROTATE_90, result.originalExifOrientation)
+            assertEquals(0, result.appliedRotateCwDegrees)
+            assertArrayEquals(beforeBytes, file.readBytes())
+        } finally {
+            upright.release()
+            canonicalRaw.release()
+        }
+    }
+
+    @Test
+    fun allFourHoldsAndPixelRotatingHalCanonicalizeToIdenticalRawAndUprightLayouts() {
+        assumeOpenCv()
+        val upright = buildFourQuadrantUprightMat()
+        try {
+            // Each entry simulates what a Camera2 HAL writes for a given hold:
+            // (exifOrientation, rawPixelsRotateCodeFromUpright)
+            // Note: EXIF=1 with upright raw pixels represents BOTH moto g34 landscape-left AND
+            // a pixel-rotating HAL (Samsung/OnePlus) in ANY hold.
+            val halCases =
+                listOf(
+                    ExifInterface.ORIENTATION_ROTATE_90 to Core.ROTATE_90_COUNTERCLOCKWISE,
+                    ExifInterface.ORIENTATION_NORMAL to null,
+                    ExifInterface.ORIENTATION_ROTATE_180 to Core.ROTATE_180,
+                    ExifInterface.ORIENTATION_ROTATE_270 to Core.ROTATE_90_CLOCKWISE,
+                )
+
+            for ((exifOrientation, rotateFromUpright) in halCases) {
+                val halPixels = Mat()
+                try {
+                    if (rotateFromUpright == null) {
+                        upright.copyTo(halPixels)
+                    } else {
+                        Core.rotate(upright, halPixels, rotateFromUpright)
+                    }
+                    val file = writeJpegWithExif(halPixels, exifOrientation)
+
+                    val result =
+                        CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(file, exifCodec = jvmExif)
+                    assertTrue("canonicalize failed for EXIF $exifOrientation", result.succeeded)
+                    assertEquals(exifOrientation, result.originalExifOrientation)
+                    assertEquals(ExifInterface.ORIENTATION_ROTATE_90, jvmExif.readOrientation(file))
+
+                    // 1. EXIF-aware readers (Binary model, Glide, Doctor web view) must see UPRIGHT:
+                    //    TL=Red, TR=Green, BL=Blue, BR=Yellow.
+                    val decodedUpright = OpenCVUtils.readBgr(file.absolutePath, applyExifRotation = true)!!
+                    try {
+                        assertEquals("upright TL for EXIF $exifOrientation", "R", dominantColor(decodedUpright, 0, 0))
+                        assertEquals("upright TR for EXIF $exifOrientation", "G", dominantColor(decodedUpright, 1, 0))
+                        assertEquals("upright BL for EXIF $exifOrientation", "B", dominantColor(decodedUpright, 0, 1))
+                        assertEquals("upright BR for EXIF $exifOrientation", "Y", dominantColor(decodedUpright, 1, 1))
+                    } finally {
+                        decodedUpright.release()
+                    }
+
+                    // 2. EXIF-blind readers (3-class app & server) must see 90° CCW from upright:
+                    //    TL=Green, TR=Yellow, BL=Red, BR=Blue.
+                    val decodedRaw = OpenCVUtils.readBgr(file.absolutePath, applyExifRotation = false)!!
+                    try {
+                        assertEquals("raw TL for EXIF $exifOrientation", "G", dominantColor(decodedRaw, 0, 0))
+                        assertEquals("raw TR for EXIF $exifOrientation", "Y", dominantColor(decodedRaw, 1, 0))
+                        assertEquals("raw BL for EXIF $exifOrientation", "R", dominantColor(decodedRaw, 0, 1))
+                        assertEquals("raw BR for EXIF $exifOrientation", "B", dominantColor(decodedRaw, 1, 1))
+                    } finally {
+                        decodedRaw.release()
+                    }
+                } finally {
+                    halPixels.release()
+                }
+            }
+        } finally {
+            upright.release()
+        }
+    }
+
+    @Test
+    fun manualRotateCanonical90CwTurnsUprightClockwiseAndFourTapsReturnToStart() {
+        assumeOpenCv()
+        val upright = buildFourQuadrantUprightMat()
+        val canonicalRaw = Mat()
+        try {
+            Core.rotate(upright, canonicalRaw, Core.ROTATE_90_COUNTERCLOCKWISE)
+            val file = writeJpegWithExif(canonicalRaw, ExifInterface.ORIENTATION_ROTATE_90)
+
+            // 1 tap CW: upright TL=R,TR=G,BL=B,BR=Y becomes TL=B,TR=R,BL=Y,BR=G.
+            assertTrue(CanonicalPhotoOrientation.rotateCanonical90Cw(file, exifCodec = jvmExif))
+            assertEquals(ExifInterface.ORIENTATION_ROTATE_90, jvmExif.readOrientation(file))
+            val afterOne = OpenCVUtils.readBgr(file.absolutePath, applyExifRotation = true)!!
+            try {
+                assertEquals("B", dominantColor(afterOne, 0, 0))
+                assertEquals("R", dominantColor(afterOne, 1, 0))
+                assertEquals("Y", dominantColor(afterOne, 0, 1))
+                assertEquals("G", dominantColor(afterOne, 1, 1))
+            } finally {
+                afterOne.release()
+            }
+
+            // 3 more taps CW return to original upright layout.
+            repeat(3) { assertTrue(CanonicalPhotoOrientation.rotateCanonical90Cw(file, exifCodec = jvmExif)) }
+            val afterFour = OpenCVUtils.readBgr(file.absolutePath, applyExifRotation = true)!!
+            try {
+                assertEquals("R", dominantColor(afterFour, 0, 0))
+                assertEquals("G", dominantColor(afterFour, 1, 0))
+                assertEquals("B", dominantColor(afterFour, 0, 1))
+                assertEquals("Y", dominantColor(afterFour, 1, 1))
+            } finally {
+                afterFour.release()
+            }
+        } finally {
+            upright.release()
+            canonicalRaw.release()
+        }
+    }
+
+    /** Asymmetric 128×128 BGR image: TL=Red, TR=Green, BL=Blue, BR=Yellow. */
+    private fun buildFourQuadrantUprightMat(): Mat {
+        val size = 128
+        val half = size / 2
+        val mat = Mat(size, size, CvType.CV_8UC3)
+        mat.submat(Rect(0, 0, half, half)).setTo(Scalar(0.0, 0.0, 255.0)) // Red (BGR)
+        mat.submat(Rect(half, 0, half, half)).setTo(Scalar(0.0, 255.0, 0.0)) // Green
+        mat.submat(Rect(0, half, half, half)).setTo(Scalar(255.0, 0.0, 0.0)) // Blue
+        mat.submat(Rect(half, half, half, half)).setTo(Scalar(0.0, 255.0, 255.0)) // Yellow
+        return mat
+    }
+
+    private fun dominantColor(mat: Mat, qx: Int, qy: Int): String {
+        val x = if (qx == 0) mat.cols() / 4 else (mat.cols() * 3) / 4
+        val y = if (qy == 0) mat.rows() / 4 else (mat.rows() * 3) / 4
+        val bgr = mat.get(y, x)
+        val b = bgr[0]
+        val g = bgr[1]
+        val r = bgr[2]
+        return when {
+            r > 180 && g > 180 && b < 80 -> "Y"
+            r > 180 && g < 80 && b < 80 -> "R"
+            g > 180 && r < 80 && b < 80 -> "G"
+            b > 180 && r < 80 && g < 80 -> "B"
+            else -> "UNKNOWN($b,$g,$r)"
+        }
+    }
+
+    private fun writeJpegWithExif(mat: Mat, exifOrientation: Int): File {
+        val file = tempDir.newFile("test_${System.nanoTime()}.jpeg")
+        assertTrue(Imgcodecs.imwrite(file.absolutePath, mat))
+        jvmExif.writeOrientation(sourceFile = null, destFile = file, orientation = exifOrientation)
+        return file
+    }
+
+    private fun assumeOpenCv() {
+        val available =
+            System.getProperty("java.library.path").orEmpty().split(File.pathSeparator).any {
+                File(it, System.mapLibraryName("opencv_java4")).isFile
+            }
+        assumeTrue("Desktop OpenCV is not on java.library.path", available)
+        // Trigger OpenCVUtils's init block so libopencv_java4 is loaded before constructing Mats.
+        OpenCVUtils
+    }
+}

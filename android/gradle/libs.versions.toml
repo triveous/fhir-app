@@ -86,6 +86,7 @@ kt3k-coveralls-ver="2.12.0"
 kotlin2 = "1.9.0"
 activity = "1.8.0"
 camerax_version = "1.2.2"
+exifinterface = "1.3.6"
 fragment = "1.7.1"
 
 [libraries]
@@ -211,6 +212,7 @@ camera-core = { group = "androidx.camera", name = "camera-core", version.ref = "
 camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "camerax_version" }
 camera-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "camerax_version" }
 camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "camerax_version" }
+exifinterface = { group = "androidx.exifinterface", name = "exifinterface", version.ref = "exifinterface" }
 fragment = { group = "androidx.fragment", name = "fragment", version.ref = "fragment" }
 
 

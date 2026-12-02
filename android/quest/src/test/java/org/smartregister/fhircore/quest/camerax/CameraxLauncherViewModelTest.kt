@@ -185,6 +185,59 @@ class CameraxLauncherViewModelTest {
         assertFalse(viewModel.uiState.value.isProcessing)
     }
 
+    @Test
+    fun manualRotateBumpsPreviewVersionAndCountAndResetsOnRetake() {
+        val meta =
+            CaptureOrientationMetadata(
+                hold = CaptureHold.LANDSCAPE_LEFT,
+                tiltFromHoldDeg = 4,
+                isFlat = false,
+                orientationKnown = true,
+                halExifOrientation = 1,
+                canonicalTurnDeg = 270,
+            )
+        viewModel.onCaptureSaved("/data/IMG_1.jpeg", meta)
+        assertEquals(0, viewModel.uiState.value.previewVersion)
+        assertFalse(viewModel.uiState.value.isRotating)
+
+        viewModel.onRotateStarted()
+        assertTrue(viewModel.uiState.value.isRotating)
+        viewModel.onRotateFinished(rotated = true)
+        assertFalse(viewModel.uiState.value.isRotating)
+        assertEquals(1, viewModel.uiState.value.previewVersion)
+
+        // Failed rotation clears busy flag without incrementing version or count.
+        viewModel.onRotateStarted()
+        viewModel.onRotateFinished(rotated = false)
+        assertEquals(1, viewModel.uiState.value.previewVersion)
+
+        val props =
+            viewModel.buildPhotoCapturedProps(
+                resultMap = null,
+                qualityProps = null,
+                combinedInferenceTimeMs = null,
+                deviceMetrics = emptyMap(),
+            )
+        assertEquals("landscape_left", props[PostHogAnalytics.Props.CAPTURE_HOLD])
+        assertEquals(4, props[PostHogAnalytics.Props.CAPTURE_TILT_DEG])
+        assertEquals(false, props[PostHogAnalytics.Props.CAPTURE_IS_FLAT])
+        assertEquals(true, props[PostHogAnalytics.Props.CAPTURE_ORIENTATION_KNOWN])
+        assertEquals(1, props[PostHogAnalytics.Props.CAPTURE_HAL_EXIF_ORIENTATION])
+        assertEquals(270, props[PostHogAnalytics.Props.CAPTURE_CANONICAL_TURN_DEG])
+        assertEquals(1, props[PostHogAnalytics.Props.CAPTURE_MANUAL_ROTATE_COUNT])
+
+        viewModel.onRetake()
+        assertEquals(0, viewModel.uiState.value.previewVersion)
+        val afterRetakeProps =
+            viewModel.buildPhotoCapturedProps(
+                resultMap = null,
+                qualityProps = null,
+                combinedInferenceTimeMs = null,
+                deviceMetrics = emptyMap(),
+            )
+        assertFalse(afterRetakeProps.containsKey(PostHogAnalytics.Props.CAPTURE_HOLD))
+    }
+
     // ───────────────────────────── feature flag ─────────────────────────────
 
     @Test

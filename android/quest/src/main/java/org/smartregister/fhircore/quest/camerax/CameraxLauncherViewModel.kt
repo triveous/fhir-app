@@ -36,9 +36,24 @@ data class CameraUiState(
     val flashOn: Boolean = false,
     val zoomIndicatorVisible: Boolean = false,
     val capturedFilePath: String? = null,
+    // Incremented whenever the captured file is rotated in place on the preview screen so the
+    // Fragment knows to reload the same path without hitting a stale Glide cache entry.
+    val previewVersion: Int = 0,
+    // True while an in-place 90° manual rotation is running on IO.
+    val isRotating: Boolean = false,
     // True while the selected photo is being processed/saved on submit. The Fragment shows a
     // blocking "processing" overlay so the user knows work is happening and can't submit twice.
     val isProcessing: Boolean = false,
+)
+
+/** Device hold and canonicalization details recorded for a single captured photo. */
+data class CaptureOrientationMetadata(
+    val hold: CaptureHold,
+    val tiltFromHoldDeg: Int?,
+    val isFlat: Boolean,
+    val orientationKnown: Boolean,
+    val halExifOrientation: Int,
+    val canonicalTurnDeg: Int,
 )
 
 /** Result of preparing a captured photo for hand-off back to the questionnaire. */
@@ -80,6 +95,8 @@ constructor(
     private var screeningId: String? = null
     private var captureStartedMs: Long? = null
     private var captureSavedMs: Long? = null
+    private var captureOrientationMetadata: CaptureOrientationMetadata? = null
+    private var manualRotateCount: Int = 0
 
     @get:VisibleForTesting
     var timeToCaptureMs: Long? = null
@@ -122,10 +139,15 @@ constructor(
     }
 
     /** The photo was written to [absolutePath]; switch to preview and record capture duration. */
-    fun onCaptureSaved(absolutePath: String) {
+    fun onCaptureSaved(
+        absolutePath: String,
+        orientationMetadata: CaptureOrientationMetadata? = null,
+    ) {
         val savedMs = elapsedRealtimeProvider()
         captureSavedMs = savedMs
         timeToCaptureMs = savedMs - (captureStartedMs ?: savedMs)
+        captureOrientationMetadata = orientationMetadata
+        manualRotateCount = 0
         ScreeningTimer.markStep(screeningId, STEP_PHOTO_CAPTURE_COMPLETED)
         _uiState.update {
             it.copy(
@@ -133,6 +155,26 @@ constructor(
                 shutterEnabled = false,
                 flashOn = false,
                 capturedFilePath = absolutePath,
+                previewVersion = 0,
+                isRotating = false,
+            )
+        }
+    }
+
+    /** Manual 90° rotation started on the review screen. */
+    fun onRotateStarted() {
+        _uiState.update { it.copy(isRotating = true) }
+    }
+
+    /** Manual 90° rotation completed; bumps [CameraUiState.previewVersion] when [rotated] is true. */
+    fun onRotateFinished(rotated: Boolean) {
+        if (rotated) {
+            manualRotateCount += 1
+        }
+        _uiState.update {
+            it.copy(
+                isRotating = false,
+                previewVersion = if (rotated) it.previewVersion + 1 else it.previewVersion,
             )
         }
     }
@@ -150,6 +192,8 @@ constructor(
     /** User chose to retake; return to capture mode. Shutter is re-enabled on the next bind. */
     fun onRetake() {
         ScreeningTimer.incrementRetake(screeningId)
+        captureOrientationMetadata = null
+        manualRotateCount = 0
         _uiState.update {
             it.copy(
                 mode = CameraMode.CAPTURE,
@@ -157,6 +201,8 @@ constructor(
                 shutterEnabled = false,
                 flashOn = false,
                 capturedFilePath = null,
+                previewVersion = 0,
+                isRotating = false,
             )
         }
     }
@@ -213,6 +259,15 @@ constructor(
         combinedInferenceTimeMs?.let {
             props[PostHogAnalytics.Props.INFERENCE_TIME_MS] = it
             props[PostHogAnalytics.Props.COMBINED_INFERENCE_TIME_MS] = it
+        }
+        captureOrientationMetadata?.let { meta ->
+            props[PostHogAnalytics.Props.CAPTURE_HOLD] = meta.hold.analyticsName
+            meta.tiltFromHoldDeg?.let { props[PostHogAnalytics.Props.CAPTURE_TILT_DEG] = it }
+            props[PostHogAnalytics.Props.CAPTURE_IS_FLAT] = meta.isFlat
+            props[PostHogAnalytics.Props.CAPTURE_ORIENTATION_KNOWN] = meta.orientationKnown
+            props[PostHogAnalytics.Props.CAPTURE_HAL_EXIF_ORIENTATION] = meta.halExifOrientation
+            props[PostHogAnalytics.Props.CAPTURE_CANONICAL_TURN_DEG] = meta.canonicalTurnDeg
+            props[PostHogAnalytics.Props.CAPTURE_MANUAL_ROTATE_COUNT] = manualRotateCount
         }
         return props
     }

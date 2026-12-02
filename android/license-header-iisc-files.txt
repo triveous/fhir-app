@@ -14,3 +14,9 @@ quest/src/test/java/org/smartregister/fhircore/quest/ui/register/profile/Develop
 
 # AI result screen sizes (AAR-567)
 quest/src/test/java/org/smartregister/fhircore/quest/ui/questionnaire/AIResultScreenTest.kt
+
+# Camera orientation tracking and canonical photo rotation
+quest/src/main/java/org/smartregister/fhircore/quest/camerax/CaptureOrientationTracker.kt
+quest/src/main/java/org/smartregister/fhircore/quest/camerax/CanonicalPhotoOrientation.kt
+quest/src/test/java/org/smartregister/fhircore/quest/camerax/CaptureOrientationTrackerTest.kt
+quest/src/test/java/org/smartregister/fhircore/quest/camerax/CanonicalPhotoOrientationTest.kt

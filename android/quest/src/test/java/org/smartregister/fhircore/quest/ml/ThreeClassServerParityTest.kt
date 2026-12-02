@@ -18,11 +18,13 @@ package org.smartregister.fhircore.quest.ml
 
 import ai.onnxruntime.OrtEnvironment
 import android.content.Context
+import androidx.exifinterface.media.ExifInterface
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import java.io.File
+import java.nio.file.Files
 import java.util.zip.ZipFile
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.abs
@@ -35,8 +37,14 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
+import org.opencv.core.Core
+import org.opencv.core.Mat
+import org.opencv.core.MatOfInt
+import org.opencv.imgcodecs.Imgcodecs
 import org.smartregister.fhircore.engine.util.AiModelConfig
 import org.smartregister.fhircore.quest.camerax.CameraxLauncherFragment
+import org.smartregister.fhircore.quest.camerax.CanonicalPhotoOrientation
+import org.smartregister.fhircore.quest.util.OpenCVUtils
 import org.w3c.dom.Element
 import timber.log.Timber
 
@@ -94,6 +102,75 @@ class ThreeClassServerParityTest(private val photo: ServerResult) {
       "Scores of ${photo.id} differ by up to $difference; server: ${photo.scores}, app: ${app.scores}",
       difference <= SCORE_TOLERANCE,
     )
+  }
+
+  @Test
+  fun `all four phone holds and pixel-rotating HAL give the server's class after canonicalization`() {
+    val sourceFile = ServerSheet.photosOf(photo).single()
+    val workDir = Files.createTempDirectory("rot_parity_${photo.id}").toFile()
+    // Source photos are moto g34 portrait (raw pixels = 90° CCW from upright, EXIF = 6).
+    // Simulate each non-portrait hold (and pixel-rotating HAL, which writes upright pixels + EXIF 1)
+    // by rotating the raw pixels and tagging the corresponding EXIF orientation.
+    val simulatedHolds =
+      listOf(
+        // Landscape-left on moto g34, OR any hold on a pixel-rotating HAL (Samsung/OnePlus):
+        // pixels are upright (raw + 90° CW), EXIF = 1.
+        Triple("landscape_left_or_pixel_hal", Core.ROTATE_90_CLOCKWISE, ExifInterface.ORIENTATION_NORMAL),
+        // Landscape-right on moto g34: pixels are 180° from upright (raw + 90° CCW), EXIF = 3.
+        Triple("landscape_right", Core.ROTATE_90_COUNTERCLOCKWISE, ExifInterface.ORIENTATION_ROTATE_180),
+        // Upside-down on moto g34: pixels are 90° CW from upright (raw + 180°), EXIF = 8.
+        Triple("upside_down", Core.ROTATE_180, ExifInterface.ORIENTATION_ROTATE_270),
+      )
+
+    try {
+      val raw = OpenCVUtils.readBgr(sourceFile.absolutePath, applyExifRotation = false)!!
+      try {
+        for ((label, rotateCode, exifOrientation) in simulatedHolds) {
+          val turned = Mat()
+          val tempFile = File(workDir, "${photo.id}_$label.jpeg")
+          try {
+            Core.rotate(raw, turned, rotateCode)
+            val params = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 98)
+            try {
+              assertTrue("write $label", Imgcodecs.imwrite(tempFile.absolutePath, turned, params))
+            } finally {
+              params.release()
+            }
+            val jvmExif = CanonicalPhotoOrientation.JpegApp1ExifCodec
+            jvmExif.writeOrientation(sourceFile = null, destFile = tempFile, orientation = exifOrientation)
+
+            val canonical =
+              CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(tempFile, exifCodec = jvmExif)
+            assertTrue("canonicalize $label on ${photo.id}", canonical.succeeded)
+            assertEquals(ExifInterface.ORIENTATION_ROTATE_90, jvmExif.readOrientation(tempFile))
+
+            val answer = AppUnderTest.screenFile(tempFile)
+            assertEquals(
+              "Combined class of ${photo.id} after $label canonicalization (app: $answer)",
+              className(photo.combined),
+              answer.prediction,
+            )
+            assertEquals(
+              "m1 class of ${photo.id} after $label canonicalization (app: $answer)",
+              className(photo.model1),
+              answer.memberPrediction("model6"),
+            )
+            assertEquals(
+              "m2 class of ${photo.id} after $label canonicalization (app: $answer)",
+              className(photo.model2),
+              answer.memberPrediction("model8"),
+            )
+          } finally {
+            turned.release()
+            tempFile.delete()
+          }
+        }
+      } finally {
+        raw.release()
+      }
+    } finally {
+      workDir.deleteRecursively()
+    }
   }
 
   /** The member's answer, on a site that runs only it and as saved on a site that runs both. */
@@ -329,34 +406,39 @@ private object AppUnderTest {
   /** What the app saves for [photo] on a site set to the 3-class model and [members] (null = both). */
   fun screen(photo: ServerResult, members: String?): Answer =
     answers.getOrPut(photo to members) {
-      val selection = selector.select(AiModelConfig(ModelCatalog.THREE_CLASS_MODEL_ID, members = members))
-      check(selection is AiModelSelection.Ready && selection.active.ignoredSetting == null) { "$selection" }
-      lastError = null
-      // The saved result has only the winning class's confidence, so the scores are read on the way.
-      var classification: PhotoClassification? = null
-      mockkObject(ScreeningOutputInterpreter)
-      val result =
-        try {
-          every { ScreeningOutputInterpreter.interpret(any(), any(), any(), any()) } answers
-            {
-              callOriginal().also { classification = it }
-            }
-          pipeline.process(
-            active = selection.active,
-            absolutePath = ServerSheet.photosOf(photo).single().absolutePath,
-            screeningId = null,
-            runAiInference = true,
-          )
-        } finally {
-          unmockkObject(ScreeningOutputInterpreter)
-        }
-      assertNotNull("The app could not process ${photo.id}: $lastError", result)
-      val scores =
-        classification!!.members.map { member ->
-          (0..2).map { member.classProbabilities.getValue(className(it)).toDouble() }
-        }
-      Answer(result!!.resultMap, scores)
+      screenFile(ServerSheet.photosOf(photo).single(), members)
     }
+
+  /** Runs the real app pipeline on any [file] without touching the parity report cache. */
+  fun screenFile(file: File, members: String? = null): Answer {
+    val selection = selector.select(AiModelConfig(ModelCatalog.THREE_CLASS_MODEL_ID, members = members))
+    check(selection is AiModelSelection.Ready && selection.active.ignoredSetting == null) { "$selection" }
+    lastError = null
+    // The saved result has only the winning class's confidence, so the scores are read on the way.
+    var classification: PhotoClassification? = null
+    mockkObject(ScreeningOutputInterpreter)
+    val result =
+      try {
+        every { ScreeningOutputInterpreter.interpret(any(), any(), any(), any()) } answers
+          {
+            callOriginal().also { classification = it }
+          }
+        pipeline.process(
+          active = selection.active,
+          absolutePath = file.absolutePath,
+          screeningId = null,
+          runAiInference = true,
+        )
+      } finally {
+        unmockkObject(ScreeningOutputInterpreter)
+      }
+    assertNotNull("The app could not process ${file.name}: $lastError", result)
+    val scores =
+      classification!!.members.map { member ->
+        (0..2).map { member.classProbabilities.getValue(className(it)).toDouble() }
+      }
+    return Answer(result!!.resultMap, scores)
+  }
 
   fun writeReport() {
     val both = answers.filterKeys { (_, members) -> members == null }

@@ -24,6 +24,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -55,6 +56,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.bumptech.glide.Glide.with
 import com.bumptech.glide.load.engine.DiskCacheStrategy
 import com.bumptech.glide.request.target.Target
+import com.bumptech.glide.signature.ObjectKey
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +79,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.collections.get
 import kotlin.math.exp
+import kotlin.math.roundToInt
 import androidx.core.view.isVisible
 import com.google.android.fhir.FhirEngine
 import dagger.hilt.android.AndroidEntryPoint
@@ -134,10 +137,14 @@ class CameraxLauncherFragment : DialogFragment() {
     private lateinit var cameraPreviewViewLay: FrameLayout
     private lateinit var previewViewImageLay: ConstraintLayout
     private lateinit var retakeButton: LinearLayout
+    private lateinit var rotateButton: LinearLayout
     private lateinit var zoomIndicatorll: LinearLayout
     private lateinit var selectButton: LinearLayout
     private lateinit var cameraControlsll: LinearLayout
     private lateinit var previewImage: ZoomableImageView
+    private lateinit var cameraGrid: CustomGraphic
+    private lateinit var tiltHintTv: TextView
+    private lateinit var aspectRatioButton: AppCompatImageButton
     private lateinit var scaleGestureDetector: ScaleGestureDetector
     private lateinit var tapGestureDetector: GestureDetector
     private lateinit var focusRing: AppCompatImageView
@@ -145,6 +152,12 @@ class CameraxLauncherFragment : DialogFragment() {
     private lateinit var cameraControl: CameraControl
     private lateinit var cameraInfo: CameraInfo
     private lateinit var zoomSeekBar: CustomSeekBar
+
+    // Tracks the physical phone hold (0/90/180/270°) and roll tilt while the camera is active so
+    // ImageCapture.targetRotation and the live horizon level match how the worker holds the phone
+    // without unlocking the portrait activity.
+    private var orientationMonitor: DeviceOrientationMonitor? = null
+    private var lastUiHold: CaptureHold = CaptureHold.PORTRAIT
 
     // Holds the ImageCapture use case only while it is actually bound to the camera. It is null
     // whenever the camera is mid-(re)bind or unbound, so a stray shutter tap can't call
@@ -164,9 +177,9 @@ class CameraxLauncherFragment : DialogFragment() {
     // Standard system camera shutter sound, played on capture for audible feedback.
     private var shutterSound: MediaActionSound? = null
 
-    // Path currently shown in the captured-photo preview, so render() only (re)loads the image
-    // when it actually changes — not on every state emission.
-    private var lastPreviewedPath: String? = null
+    // Key ("path#previewVersion") currently shown in the captured-photo preview, so render() only
+    // (re)loads the image when the file or its manual-rotation version changes.
+    private var lastPreviewKey: String? = null
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -220,15 +233,21 @@ class CameraxLauncherFragment : DialogFragment() {
         cameraPreviewViewLay = view.findViewById(R.id.camera_preview_fl)
         previewViewImageLay = view.findViewById(R.id.photo_preview_cl)
         retakeButton = view.findViewById(R.id.retake_ll)
+        rotateButton = view.findViewById(R.id.rotate_ll)
         zoomIndicatorll = view.findViewById(R.id.zoomIndicatorll)
         selectButton = view.findViewById(R.id.done_ll)
         cameraControlsll = view.findViewById(R.id.cameraControlsll)
         previewImage = view.findViewById(R.id.previewImage)
+        cameraGrid = view.findViewById(R.id.cameraGrid)
+        tiltHintTv = view.findViewById(R.id.tiltHintTv)
+        aspectRatioButton = view.findViewById(R.id.aspectRatio)
         zoomSeekBar = view.findViewById(R.id.zoomSeekBar)
         captureProgress = view.findViewById(R.id.captureProgress)
         captureFlashOverlay = view.findViewById(R.id.captureFlashOverlay)
         processingOverlay = view.findViewById(R.id.processingOverlay)
         focusRing = view.findViewById(R.id.focusRing)
+
+        orientationMonitor = DeviceOrientationMonitor(requireContext()) { onOrientationReading(it) }
 
         // A fresh view means no submit is in flight (any prior coroutine was cancelled with the old
         // view), so clear any stale processing flag to avoid a stuck overlay after recreation.
@@ -238,13 +257,24 @@ class CameraxLauncherFragment : DialogFragment() {
         shutterSound = MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
 
         selectButton.setSafeOnClickListener(interval = 6000) {
-            // Ignore the tap if a submit is already being processed (the overlay also blocks it),
-            // so the AI inference can't be kicked off twice.
-            if (cameraxViewModel.uiState.value.isProcessing) return@setSafeOnClickListener
-            val path = cameraxViewModel.uiState.value.capturedFilePath
+            // Ignore the tap if a submit or in-place rotation is already running, so AI inference
+            // can't run twice or read a file mid-rotation.
+            val currentState = cameraxViewModel.uiState.value
+            if (currentState.isProcessing || currentState.isRotating) return@setSafeOnClickListener
+            val path = currentState.capturedFilePath
             if (path.isNullOrEmpty()) return@setSafeOnClickListener
             lifecycleScope.launch {
                 onPhotoSelected(path)
+            }
+        }
+
+        rotateButton.setOnClickListener {
+            val currentState = cameraxViewModel.uiState.value
+            if (currentState.isProcessing || currentState.isRotating) return@setOnClickListener
+            val path = currentState.capturedFilePath
+            if (path.isNullOrEmpty()) return@setOnClickListener
+            lifecycleScope.launch {
+                rotateCapturedPhoto(path)
             }
         }
 
@@ -273,6 +303,7 @@ class CameraxLauncherFragment : DialogFragment() {
         }
 
         retakeButton.setOnClickListener {
+            if (cameraxViewModel.uiState.value.isRotating) return@setOnClickListener
             // onRetake() flips back to capture mode (shutter stays disabled until the camera
             // rebinds, which avoids reopening the retake race) and bumps the retake counter.
             cameraxViewModel.onRetake()
@@ -344,16 +375,25 @@ class CameraxLauncherFragment : DialogFragment() {
         previewViewImageLay.visibility = if (inCaptureMode) View.GONE else View.VISIBLE
 
         // Load (or restore) the captured photo into the preview whenever we are in PREVIEW mode.
-        // Guarded by lastPreviewedPath so it only decodes when the photo actually changes.
+        // Guarded by lastPreviewKey so it only decodes when the photo or its rotation version
+        // actually changes — not on every state emission.
         if (inCaptureMode) {
-            lastPreviewedPath = null
+            lastPreviewKey = null
         } else {
+            tiltHintTv.visibility = View.GONE
             val path = state.capturedFilePath
-            if (!path.isNullOrEmpty() && path != lastPreviewedPath) {
-                lastPreviewedPath = path
-                showCapturedPreview(File(path))
+            val previewKey = path?.let { "$it#${state.previewVersion}" }
+            if (!path.isNullOrEmpty() && previewKey != lastPreviewKey) {
+                lastPreviewKey = previewKey
+                showCapturedPreview(File(path), state.previewVersion)
             }
         }
+
+        val previewActionsEnabled = !state.isRotating && !state.isProcessing
+        rotateButton.isEnabled = previewActionsEnabled
+        rotateButton.alpha = if (previewActionsEnabled) 1f else 0.5f
+        retakeButton.isEnabled = previewActionsEnabled
+        selectButton.isEnabled = previewActionsEnabled
 
         // Spinner over the shutter while the capture is in flight (before the preview appears).
         captureProgress.visibility =
@@ -381,10 +421,12 @@ class CameraxLauncherFragment : DialogFragment() {
      * scaling. If the full decode runs out of memory, `error()` falls back to a downsampled load so
      * the user always sees the photo and the app never crashes.
      */
-    private fun showCapturedPreview(file: File) {
+    private fun showCapturedPreview(file: File, previewVersion: Int) {
         val ctx = context ?: return
+        val cacheKey = ObjectKey("${file.absolutePath}#$previewVersion")
         with(ctx)
             .load(file)
+            .signature(cacheKey)
             .diskCacheStrategy(DiskCacheStrategy.NONE)
             .skipMemoryCache(true)
             .dontTransform()
@@ -392,10 +434,62 @@ class CameraxLauncherFragment : DialogFragment() {
             .error(
                 with(ctx)
                     .load(file)
+                    .signature(cacheKey)
                     .diskCacheStrategy(DiskCacheStrategy.NONE)
                     .skipMemoryCache(true)
             )
             .into(previewImage)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        orientationMonitor?.start()
+    }
+
+    override fun onStop() {
+        orientationMonitor?.stop()
+        super.onStop()
+    }
+
+    /**
+     * Applies live physical-orientation updates to the horizon level overlay, in-place rotating
+     * camera chrome icons, and the non-blocking diagonal-tilt hint. Activity orientation stays
+     * locked to portrait throughout.
+     */
+    private fun onOrientationReading(reading: OrientationReading) {
+        if (!isAdded || view == null) return
+        cameraGrid.updateOrientation(reading)
+
+        val inCaptureMode = cameraxViewModel.uiState.value.mode == CameraMode.CAPTURE
+        tiltHintTv.isVisible = inCaptureMode && reading.isSignificantlyTilted()
+
+        if (reading.hold != lastUiHold) {
+            lastUiHold = reading.hold
+            val targetDeg = reading.hold.uiRotationDeg
+            listOf<View>(flashButton, zoomIv, closeCameraIB, aspectRatioButton, tiltHintTv).forEach { v ->
+                val endRotation =
+                    CaptureOrientationStateMachine.shortestAnimationTarget(v.rotation, targetDeg)
+                v.animate().rotation(endRotation).setDuration(ICON_ROTATE_ANIM_MS).start()
+            }
+        }
+    }
+
+    /** Rotates the previewed canonical JPEG 90° clockwise on IO and reloads the preview. */
+    private suspend fun rotateCapturedPhoto(absolutePath: String) {
+        cameraxViewModel.onRotateStarted()
+        val rotated =
+            try {
+                withContext(Dispatchers.IO) {
+                    CanonicalPhotoOrientation.rotateCanonical90Cw(File(absolutePath))
+                }
+            } catch (e: Exception) {
+                Timber.e(e, "Failed to rotate captured photo manually")
+                false
+            }
+        cameraxViewModel.onRotateFinished(rotated)
+        if (!rotated && isAdded) {
+            activity?.showToast(getString(R.string.image_capture_failed), Toast.LENGTH_SHORT)
+        }
     }
 
     /** Plays the standard-camera capture feedback: shutter sound, button bounce and screen flash. */
@@ -676,12 +770,37 @@ class CameraxLauncherFragment : DialogFragment() {
         try {
             val file = File.createTempFile("IMG_", ".jpeg", requireContext().filesDir)
             val outputOptions = ImageCapture.OutputFileOptions.Builder(file).build()
+            val captureReading = orientationMonitor?.latestReading ?: OrientationReading()
+            // Tell CameraX the physical hold right at shutter time so the HAL (or CameraX quirk
+            // path) records the true upright orientation without unlocking the portrait activity.
+            imageCapture.targetRotation = captureReading.hold.surfaceRotation
 
             imageCapture.takePicture(
                 outputOptions, cameraExecutor, object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                         cameraControl.enableTorch(false)
+                        // Canonicalize on cameraExecutor BEFORE preview / AI / attach so every
+                        // consumer (3-class app, 3-class server, binary app, review UI, doctor
+                        // web viewer) sees the exact same canonical file on every phone model.
+                        val canonicalResult =
+                            CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(file)
+                        if (!canonicalResult.succeeded) {
+                            PostHogAnalytics.captureError(
+                                "CameraxLauncherFragment",
+                                "Photo canonical rotation failed (exif=${canonicalResult.originalExifOrientation})",
+                            )
+                        }
+                        val orientationMetadata =
+                            CaptureOrientationMetadata(
+                                hold = captureReading.hold,
+                                tiltFromHoldDeg = captureReading.tiltFromHoldDeg?.roundToInt(),
+                                isFlat = captureReading.isFlat,
+                                orientationKnown = captureReading.orientationKnown,
+                                halExifOrientation = canonicalResult.originalExifOrientation,
+                                canonicalTurnDeg = canonicalResult.appliedRotateCwDegrees,
+                            )
                         lifecycleScope.launch {
+                            if (!isAdded) return@launch
                             try {
                                 if (::cameraProviderFuture.isInitialized) {
                                     cameraProviderFuture.get().unbindAll()
@@ -698,7 +817,7 @@ class CameraxLauncherFragment : DialogFragment() {
                             // state flips to PREVIEW (see showCapturedPreview). Driving it from
                             // state means the preview is restored correctly after the fragment is
                             // recreated or the app is resumed, not just on this one callback.
-                            cameraxViewModel.onCaptureSaved(file.absolutePath)
+                            cameraxViewModel.onCaptureSaved(file.absolutePath, orientationMetadata)
                             if (::cameraExecutor.isInitialized) {
                                 cameraExecutor.shutdown()
                             }
@@ -989,6 +1108,8 @@ class CameraxLauncherFragment : DialogFragment() {
 
     override fun onDestroy() {
         super.onDestroy()
+        orientationMonitor?.stop()
+        orientationMonitor = null
         if(this::cameraExecutor.isInitialized){
             cameraExecutor.shutdown()
         }
@@ -1005,6 +1126,7 @@ class CameraxLauncherFragment : DialogFragment() {
     private data class MemberRun(val probability: Float, val inferenceTimeMs: Long)
 
     companion object {
+        private const val ICON_ROTATE_ANIM_MS = 200L
         private const val ARG_SAVED_PHOTO_URI = "arg_saved_photo_uri"
         private const val ARG_SCREENING_ID = "arg_screening_id"
         private const val MODEL_VERSION = "v38"
