@@ -42,6 +42,8 @@ data class CameraUiState(
     val zoomRatio: Float = CameraxLauncherViewModel.DEFAULT_ZOOM_RATIO,
     /** The fixed zoom levels this camera can actually reach (levels above its max are dropped). */
     val availableZoomRatios: List<Float> = CameraxLauncherViewModel.ZOOM_LEVELS,
+    /** Whether the 1x / 2x / 3x options are shown; they stay hidden behind the zoom icon. */
+    val zoomLevelsVisible: Boolean = false,
     val capturedFilePath: String? = null,
     // Incremented whenever the captured file is rotated in place on the preview screen so the
     // Fragment knows to reload the same path without hitting a stale Glide cache entry.
@@ -221,6 +223,12 @@ constructor(
 
     fun toggleFlash() {
         _uiState.update { it.copy(flashOn = !it.flashOn) }
+    }
+
+    /** Zoom icon tapped: show or hide the 1x / 2x / 3x options. Only on the live preview. */
+    fun toggleZoomLevels() {
+        if (_uiState.value.mode != CameraMode.CAPTURE) return
+        _uiState.update { it.copy(zoomLevelsVisible = !it.zoomLevelsVisible) }
     }
 
     /**

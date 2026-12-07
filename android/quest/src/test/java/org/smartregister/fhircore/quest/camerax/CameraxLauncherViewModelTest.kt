@@ -171,6 +171,25 @@ class CameraxLauncherViewModelTest {
     // ───────────────────────────── fixed zoom levels ─────────────────────────────
 
     @Test
+    fun zoomLevelsAreHiddenUntilZoomIconToggled() {
+        assertFalse(viewModel.uiState.value.zoomLevelsVisible)
+        viewModel.onCameraBound()
+        viewModel.toggleZoomLevels()
+        assertTrue(viewModel.uiState.value.zoomLevelsVisible)
+        viewModel.toggleZoomLevels()
+        assertFalse(viewModel.uiState.value.zoomLevelsVisible)
+    }
+
+    @Test
+    fun zoomIconToggleIgnoredOnPhotoPreview() {
+        viewModel.onCameraBound()
+        viewModel.beginCapture()
+        viewModel.onCaptureSaved("/tmp/x.jpeg")
+        viewModel.toggleZoomLevels()
+        assertFalse(viewModel.uiState.value.zoomLevelsVisible)
+    }
+
+    @Test
     fun selectZoomRatioSwitchesBetweenFixedLevels() {
         assertTrue(viewModel.selectZoomRatio(2f))
         assertEquals(2f, viewModel.uiState.value.zoomRatio)

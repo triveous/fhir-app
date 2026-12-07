@@ -148,6 +148,7 @@ class CameraxLauncherFragment : DialogFragment() {
     private val hideFocusRingRunnable = Runnable { hideFocusIndicator() }
     private lateinit var cameraControl: CameraControl
     private lateinit var cameraInfo: CameraInfo
+    private lateinit var zoomIv: AppCompatImageView
     private lateinit var zoomLevelsGroup: View
     // Fixed zoom level -> its chip (1x / 2x / 3x), in display order.
     private lateinit var zoomChips: List<Pair<Float, TextView>>
@@ -243,6 +244,7 @@ class CameraxLauncherFragment : DialogFragment() {
         cameraGrid = view.findViewById(R.id.cameraGrid)
         tiltHintTv = view.findViewById(R.id.tiltHintTv)
         aspectRatioButton = view.findViewById(R.id.aspectRatio)
+        zoomIv = view.findViewById(R.id.zoomIv)
         zoomLevelsGroup = view.findViewById(R.id.zoomLevelsGroup)
         zoomChips = listOf(
             1f to view.findViewById<TextView>(R.id.zoom1x),
@@ -291,6 +293,8 @@ class CameraxLauncherFragment : DialogFragment() {
             }
             dismiss()
         }
+
+        zoomIv.setOnClickListener { cameraxViewModel.toggleZoomLevels() }
 
         zoomChips.forEach { (ratio, chip) ->
             chip.contentDescription = getString(R.string.camera_zoom_level_description, chip.text)
@@ -416,7 +420,10 @@ class CameraxLauncherFragment : DialogFragment() {
         }
     }
 
-    /** Shows the reachable fixed zoom levels and highlights the selected one. */
+    /**
+     * The 1x / 2x / 3x options sit behind the zoom icon and are shown only while toggled open on
+     * the live preview. Shows the reachable levels and highlights the selected one.
+     */
     private fun renderZoomLevels(state: CameraUiState) {
         zoomChips.forEach { (ratio, chip) ->
             chip.visibility = if (ratio in state.availableZoomRatios) View.VISIBLE else View.GONE
@@ -424,10 +431,13 @@ class CameraxLauncherFragment : DialogFragment() {
             chip.isSelected = selected
             chip.typeface = if (selected) Typeface.DEFAULT_BOLD else zoomChipTypeface
         }
-        // A camera that can't zoom at all leaves only 1x: nothing to choose, so hide the control.
+        // A camera that can't zoom at all leaves only 1x: nothing to choose, so hide the icon.
         // INVISIBLE (not GONE) keeps the flash / aspect-ratio buttons exactly where they are.
-        zoomLevelsGroup.visibility =
-            if (state.availableZoomRatios.size > 1) View.VISIBLE else View.INVISIBLE
+        val canZoom = state.availableZoomRatios.size > 1
+        zoomIv.visibility = if (canZoom) View.VISIBLE else View.INVISIBLE
+        val showLevels = canZoom && state.zoomLevelsVisible && state.mode == CameraMode.CAPTURE
+        zoomIv.isSelected = showLevels
+        zoomLevelsGroup.visibility = if (showLevels) View.VISIBLE else View.GONE
     }
 
     /**
@@ -501,7 +511,7 @@ class CameraxLauncherFragment : DialogFragment() {
         if (reading.hold != lastUiHold) {
             lastUiHold = reading.hold
             val targetDeg = reading.hold.uiRotationDeg
-            (listOf<View>(flashButton, closeCameraIB, aspectRatioButton, tiltHintTv) + zoomChips.map { it.second }).forEach { v ->
+            (listOf<View>(flashButton, zoomIv, closeCameraIB, aspectRatioButton, tiltHintTv) + zoomChips.map { it.second }).forEach { v ->
                 val endRotation =
                     CaptureOrientationStateMachine.shortestAnimationTarget(v.rotation, targetDeg)
                 v.animate().rotation(endRotation).setDuration(ICON_ROTATE_ANIM_MS).start()
