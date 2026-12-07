@@ -173,4 +173,28 @@ class CaptureOrientationTrackerTest {
         assertEquals(90f, CaptureOrientationStateMachine.shortestAnimationTarget(0f, 90f), 0.01f)
         assertEquals(0f, CaptureOrientationStateMachine.shortestAnimationTarget(90f, 0f), 0.01f)
     }
+
+    @Test
+    fun snappedForCaptureKeepsResidualTiltWithin45DegreesAcrossHysteresisZone() {
+        val sm = CaptureOrientationStateMachine(hysteresisDeg = 10f)
+        assertEquals(CaptureHold.PORTRAIT, sm.onDeviceAngle(0).hold)
+
+        // At 50°, UI stays PORTRAIT (+50°) to avoid icon flicker, but snappedForCapture() snaps
+        // cleanly to LANDSCAPE_RIGHT (90°) with -40° residual so total angle stays exactly 50°.
+        val uiReading = sm.onDeviceAngle(50)
+        assertEquals(CaptureHold.PORTRAIT, uiReading.hold)
+        assertEquals(50f, uiReading.signedTiltDeg!!, 0.01f)
+
+        val snapped = uiReading.snappedForCapture()
+        assertEquals(CaptureHold.LANDSCAPE_RIGHT, snapped.hold)
+        assertEquals(-40f, snapped.signedTiltDeg!!, 0.01f)
+        assertEquals(40f, snapped.tiltFromHoldDeg!!, 0.01f)
+        val totalAngle = (snapped.hold.centerDeviceAngleDeg + snapped.signedTiltDeg!! + 360f) % 360f
+        assertEquals(50f, totalAngle, 0.01f)
+
+        // When flat, snappedForCapture keeps last hold and leaves signedTiltDeg null.
+        val flat = sm.onDeviceAngle(OrientationEventListener.ORIENTATION_UNKNOWN).snappedForCapture()
+        assertTrue(flat.isFlat)
+        assertNull(flat.signedTiltDeg)
+    }
 }

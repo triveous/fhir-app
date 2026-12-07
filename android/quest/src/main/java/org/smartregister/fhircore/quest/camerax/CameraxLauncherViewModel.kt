@@ -54,6 +54,7 @@ data class CaptureOrientationMetadata(
     val orientationKnown: Boolean,
     val halExifOrientation: Int,
     val canonicalTurnDeg: Int,
+    val appliedDeTiltDeg: Int = 0,
 )
 
 /** Result of preparing a captured photo for hand-off back to the questionnaire. */
@@ -267,6 +268,7 @@ constructor(
             props[PostHogAnalytics.Props.CAPTURE_ORIENTATION_KNOWN] = meta.orientationKnown
             props[PostHogAnalytics.Props.CAPTURE_HAL_EXIF_ORIENTATION] = meta.halExifOrientation
             props[PostHogAnalytics.Props.CAPTURE_CANONICAL_TURN_DEG] = meta.canonicalTurnDeg
+            props[PostHogAnalytics.Props.CAPTURE_DETILT_DEG] = meta.appliedDeTiltDeg
             props[PostHogAnalytics.Props.CAPTURE_MANUAL_ROTATE_COUNT] = manualRotateCount
         }
         return props

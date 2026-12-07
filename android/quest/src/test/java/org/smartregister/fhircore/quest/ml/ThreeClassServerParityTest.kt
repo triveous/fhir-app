@@ -40,7 +40,11 @@ import org.junit.runners.Parameterized
 import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.MatOfInt
+import org.opencv.core.Point
+import org.opencv.core.Rect
+import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
+import org.opencv.imgproc.Imgproc
 import org.smartregister.fhircore.engine.util.AiModelConfig
 import org.smartregister.fhircore.quest.camerax.CameraxLauncherFragment
 import org.smartregister.fhircore.quest.camerax.CanonicalPhotoOrientation
@@ -162,6 +166,108 @@ class ThreeClassServerParityTest(private val photo: ServerResult) {
             )
           } finally {
             turned.release()
+            tempFile.delete()
+          }
+        }
+      } finally {
+        raw.release()
+      }
+    } finally {
+      workDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `tilted 0, 90, 180 and 270 degree 4by3 holds match the straight baseline after de-tilting`() {
+    // Avoid macOS OpenCV parallel worker-pool static destructor race (exit 134) with ONNX Runtime.
+    OpenCVUtils
+    Core.setNumThreads(0)
+    val sourceFile = ServerSheet.photosOf(photo).single()
+    val workDir = Files.createTempDirectory("tilt_parity_${photo.id}").toFile()
+    val jvmExif = CanonicalPhotoOrientation.JpegApp1ExifCodec
+    // Use an inner 1800×1800 square and 2400×1800 4:3 sensor inside the real 3072×3072 photo so
+    // every tilted capture contains 100% real scene pixels (diagonal 3000 <= 3072).
+    val squareSide = 1800
+    val sensorW = 2400
+    val sensorH = squareSide
+    val tiltedHolds =
+      listOf(
+        // (label, holdDeg, tiltDeg, halExif) — covers slight tilts at portrait, 90°, 180° and 270°
+        // leveled with clean inscribed-square crop (zero synthetic corner pixels).
+        listOf("portrait_+5", 0, 5f, ExifInterface.ORIENTATION_ROTATE_90),
+        listOf("landscape_right_-5", 90, -5f, ExifInterface.ORIENTATION_ROTATE_180),
+        listOf("upside_down_+5", 180, 5f, ExifInterface.ORIENTATION_ROTATE_270),
+        listOf("landscape_left_-5", 270, -5f, ExifInterface.ORIENTATION_NORMAL),
+      )
+
+    try {
+      val raw = OpenCVUtils.readBgr(sourceFile.absolutePath, applyExifRotation = false)!!
+      try {
+        val cx = raw.cols() / 2.0
+        val cy = raw.rows() / 2.0
+
+        // Baseline: camera held perfectly straight (0°), center 1800×1800 square.
+        val baselineCrop = Rect((raw.cols() - squareSide) / 2, (raw.rows() - squareSide) / 2, squareSide, squareSide)
+        val baselineMat = Mat(raw, baselineCrop)
+        val baselineFile = File(workDir, "${photo.id}_baseline.jpeg")
+        try {
+          val params = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 98)
+          try {
+            assertTrue(Imgcodecs.imwrite(baselineFile.absolutePath, baselineMat, params))
+          } finally {
+            params.release()
+          }
+          jvmExif.writeOrientation(null, baselineFile, ExifInterface.ORIENTATION_ROTATE_90)
+        } finally {
+          baselineMat.release()
+        }
+        val baseline = AppUnderTest.screenFile(baselineFile)
+
+        for (entry in tiltedHolds) {
+          val label = entry[0] as String
+          val holdDeg = entry[1] as Int
+          val tiltDeg = entry[2] as Float
+          val halExif = entry[3] as Int
+
+          // raw is already 90° CCW from upright (= portrait moto g34 sensor layout).
+          // Rotating raw CCW by (holdDeg + tiltDeg) produces the 4:3 HAL buffer for that hold+tilt!
+          val rotMatrix = Imgproc.getRotationMatrix2D(Point(cx, cy), (holdDeg + tiltDeg).toDouble(), 1.0)
+          val rotated = Mat()
+          val tempFile = File(workDir, "${photo.id}_$label.jpeg")
+          try {
+            Imgproc.warpAffine(raw, rotated, rotMatrix, Size(raw.cols().toDouble(), raw.rows().toDouble()), Imgproc.INTER_CUBIC)
+            val sensorCrop = Rect((raw.cols() - sensorW) / 2, (raw.rows() - sensorH) / 2, sensorW, sensorH)
+            val sensorFrame = Mat(rotated, sensorCrop)
+            try {
+              val params = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 98)
+              try {
+                assertTrue(Imgcodecs.imwrite(tempFile.absolutePath, sensorFrame, params))
+              } finally {
+                params.release()
+              }
+            } finally {
+              sensorFrame.release()
+            }
+            jvmExif.writeOrientation(null, tempFile, halExif)
+
+            val canonical =
+              CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(
+                file = tempFile,
+                signedTiltCwDeg = tiltDeg,
+                exifCodec = jvmExif,
+              )
+            assertTrue("canonicalize $label on ${photo.id}", canonical.succeeded)
+            assertEquals(ExifInterface.ORIENTATION_ROTATE_90, jvmExif.readOrientation(tempFile))
+
+            val actual = AppUnderTest.screenFile(tempFile)
+            assertEquals(
+              "Combined class of ${photo.id} after $label de-tilting (baseline=$baseline, actual=$actual)",
+              baseline.prediction,
+              actual.prediction,
+            )
+          } finally {
+            rotMatrix.release()
+            rotated.release()
             tempFile.delete()
           }
         }

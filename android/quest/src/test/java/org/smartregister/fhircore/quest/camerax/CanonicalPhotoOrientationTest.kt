@@ -29,9 +29,12 @@ import org.junit.rules.TemporaryFolder
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Point
 import org.opencv.core.Rect
 import org.opencv.core.Scalar
+import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
+import org.opencv.imgproc.Imgproc
 import org.smartregister.fhircore.quest.util.OpenCVUtils
 
 /**
@@ -213,6 +216,144 @@ class CanonicalPhotoOrientationTest {
         } finally {
             upright.release()
             canonicalRaw.release()
+        }
+    }
+
+    @Test
+    fun tiltedShotsAtAllFourHoldsOn4By3SensorLevelToUprightSquare() {
+        assumeOpenCv()
+        // Build a 320×320 real-world scene with four compass dots around center:
+        // Top=Red, Right=Green, Bottom=Blue, Left=Yellow.
+        val worldSize = 320
+        val world = Mat(worldSize, worldSize, CvType.CV_8UC3, Scalar(30.0, 30.0, 30.0))
+        val cx = worldSize / 2.0
+        val cy = worldSize / 2.0
+        val offset = 45.0
+        Imgproc.circle(world, Point(cx, cy - offset), 14, Scalar(0.0, 0.0, 255.0), -1) // Top = Red
+        Imgproc.circle(world, Point(cx + offset, cy), 14, Scalar(0.0, 255.0, 0.0), -1) // Right = Green
+        Imgproc.circle(world, Point(cx, cy + offset), 14, Scalar(255.0, 0.0, 0.0), -1) // Bottom = Blue
+        Imgproc.circle(world, Point(cx - offset, cy), 14, Scalar(0.0, 255.0, 255.0), -1) // Left = Yellow
+
+        // Simulate a 4:3 sensor (240×180) held at each cardinal hold + residual tilt (±15°).
+        // When the phone tilts CW by (holdDeg + tiltDeg), the real world rotates CCW by that same
+        // angle in the sensor's upright view.
+        val sensorW = 240
+        val sensorH = 180
+        val halHolds =
+            listOf(
+                Triple("portrait", 0, ExifInterface.ORIENTATION_ROTATE_90),
+                Triple("landscape_right", 90, ExifInterface.ORIENTATION_ROTATE_180),
+                Triple("upside_down", 180, ExifInterface.ORIENTATION_ROTATE_270),
+                Triple("landscape_left", 270, ExifInterface.ORIENTATION_NORMAL),
+            )
+        val tilts = listOf(-15f, +15f)
+
+        try {
+            for ((holdName, holdDeg, halExif) in halHolds) {
+                for (tiltDeg in tilts) {
+                    // In raw sensor coordinates (90° CCW from portrait, i.e., landscape-left is 0°):
+                    // total camera CW angle from raw sensor natural upright (270°) is
+                    // (holdDeg + tiltDeg - 270) = (holdDeg + tiltDeg + 90).
+                    // Rotating the world CCW by that angle in OpenCV gives what the 4:3 sensor sees!
+                    val sensorCwAngle = holdDeg + tiltDeg + 90.0
+                    val mCam = Imgproc.getRotationMatrix2D(Point(cx, cy), sensorCwAngle, 1.0)
+                    val rotatedWorld = Mat()
+                    try {
+                        Imgproc.warpAffine(
+                            world,
+                            rotatedWorld,
+                            mCam,
+                            Size(worldSize.toDouble(), worldSize.toDouble()),
+                            Imgproc.INTER_CUBIC,
+                        )
+                        val sensorCrop =
+                            Rect(
+                                (worldSize - sensorW) / 2,
+                                (worldSize - sensorH) / 2,
+                                sensorW,
+                                sensorH,
+                            )
+                        val sensorFrame = Mat(rotatedWorld, sensorCrop)
+                        val file = writeJpegWithExif(sensorFrame, halExif)
+                        sensorFrame.release()
+
+                        val result =
+                            CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(
+                                file = file,
+                                signedTiltCwDeg = tiltDeg,
+                                exifCodec = jvmExif,
+                            )
+                        assertTrue("$holdName tilt=$tiltDeg succeeded", result.succeeded)
+                        assertTrue("$holdName tilt=$tiltDeg modified", result.wasModified)
+                        assertEquals(tiltDeg, result.appliedDeTiltCwDegrees, 0.01f)
+                        assertEquals(ExifInterface.ORIENTATION_ROTATE_90, jvmExif.readOrientation(file))
+
+                        // Decoded upright must be the clean inscribed square (zero synthetic/blurred
+                        // corners) with compass dots back at exact Top=R, Right=G, Bottom=B, Left=Y!
+                        val expectedSide =
+                            CanonicalPhotoOrientation.inscribedSquareSide(sensorW, sensorH, tiltDeg)
+                        val upright = OpenCVUtils.readBgr(file.absolutePath, applyExifRotation = true)!!
+                        try {
+                            assertEquals(expectedSide, upright.cols())
+                            assertEquals(expectedSide, upright.rows())
+                            val ucx = expectedSide / 2
+                            val ucy = expectedSide / 2
+                            val d = offset.toInt()
+                            assertEquals("$holdName $tiltDeg Top", "R", colorAt(upright, ucx, ucy - d))
+                            assertEquals("$holdName $tiltDeg Right", "G", colorAt(upright, ucx + d, ucy))
+                            assertEquals("$holdName $tiltDeg Bottom", "B", colorAt(upright, ucx, ucy + d))
+                            assertEquals("$holdName $tiltDeg Left", "Y", colorAt(upright, ucx - d, ucy))
+                        } finally {
+                            upright.release()
+                        }
+                    } finally {
+                        mCam.release()
+                        rotatedWorld.release()
+                    }
+                }
+            }
+        } finally {
+            world.release()
+        }
+    }
+
+    @Test
+    fun subDeadzoneTiltOnSquareExif6FileStaysByteIdentical() {
+        assumeOpenCv()
+        val upright = buildFourQuadrantUprightMat()
+        val canonicalRaw = Mat()
+        try {
+            Core.rotate(upright, canonicalRaw, Core.ROTATE_90_COUNTERCLOCKWISE)
+            val file = writeJpegWithExif(canonicalRaw, ExifInterface.ORIENTATION_ROTATE_90)
+            val before = file.readBytes()
+
+            val result =
+                CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(
+                    file = file,
+                    signedTiltCwDeg = 1.0f,
+                    exifCodec = jvmExif,
+                )
+            assertTrue(result.succeeded)
+            assertFalse(result.wasModified)
+            assertEquals(0f, result.appliedDeTiltCwDegrees, 0.001f)
+            assertArrayEquals(before, file.readBytes())
+        } finally {
+            upright.release()
+            canonicalRaw.release()
+        }
+    }
+
+    private fun colorAt(mat: Mat, x: Int, y: Int): String {
+        val bgr = mat.get(y, x)
+        val b = bgr[0]
+        val g = bgr[1]
+        val r = bgr[2]
+        return when {
+            r > 180 && g > 180 && b < 80 -> "Y"
+            r > 180 && g < 80 && b < 80 -> "R"
+            g > 180 && r < 80 && b < 80 -> "G"
+            b > 180 && r < 80 && g < 80 -> "B"
+            else -> "UNKNOWN($b,$g,$r)"
         }
     }
 

@@ -700,19 +700,14 @@ class CameraxLauncherFragment : DialogFragment() {
             try {
                 val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
 
-                // What you see is what you save. Preview and capture both use the sensor's full
-                // 4:3 stream, and are bound together with a square (1:1) ViewPort, so CameraX
-                // crops BOTH to the same centre square of the sensor: the square PreviewView shows
-                // exactly the area the saved JPEG contains. Before this, the capture asked for a
-                // 4096x4096 (square) target while the preview was an unrelated 4:3 stream in a box
-                // slightly taller than square, so the user saw strips at the top and bottom that
-                // were never in the saved photo (QC measured ~0.5 cm per side).
-                //
-                // The saved photo keeps the same shape and field of view as before (the centre
-                // square of the 4:3 sensor), so the images the AI model sees do not change.
-                // Preview stays display-sized (no 4096 target), which keeps the camera quick to
-                // start; ImageCapture picks the largest 4:3 size, so the square crop keeps the
-                // full sensor height (e.g. 3000x3000 from a 4000x3000 sensor).
+                // What you see is what you save — with full 4:3 headroom for continuous de-tilting.
+                // Preview uses the sensor's 4:3 stream inside the square (1:1) PreviewView with
+                // scaleType="fillCenter", displaying the exact centre square of the sensor.
+                // ImageCapture captures the full uncropped 4:3 frame (skipping CameraX's extra
+                // BitmapRegionDecoder pass); CanonicalPhotoOrientation then applies any quarter
+                // turn + continuous roll leveling on the full 4:3 frame (using the extra real
+                // sensor pixels along the long axis so tilted shots keep their exact 1.0x framing
+                // without corner zoom) and crops the same centre square in one single encode.
                 val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
                 val preview = Preview.Builder()
                     .setTargetAspectRatio(AspectRatio.RATIO_4_3)
@@ -729,17 +724,9 @@ class CameraxLauncherFragment : DialogFragment() {
                     .setTargetRotation(rotation)
                     .build()
 
-                val viewPort = ViewPort.Builder(Rational(1, 1), rotation)
-                    .setScaleType(ViewPort.FILL_CENTER)
-                    .build()
-                val useCaseGroup = UseCaseGroup.Builder()
-                    .addUseCase(preview)
-                    .addUseCase(imageCapture)
-                    .setViewPort(viewPort)
-                    .build()
-
                 cameraProvider.unbindAll()
-                val camera = cameraProvider.bindToLifecycle(this, cameraSelector, useCaseGroup)
+                val camera =
+                    cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageCapture)
 
                 cameraControl = camera.cameraControl
                 cameraInfo = camera.cameraInfo
@@ -770,20 +757,26 @@ class CameraxLauncherFragment : DialogFragment() {
         try {
             val file = File.createTempFile("IMG_", ".jpeg", requireContext().filesDir)
             val outputOptions = ImageCapture.OutputFileOptions.Builder(file).build()
-            val captureReading = orientationMonitor?.latestReading ?: OrientationReading()
-            // Tell CameraX the physical hold right at shutter time so the HAL (or CameraX quirk
-            // path) records the true upright orientation without unlocking the portrait activity.
+            val captureReading =
+                (orientationMonitor?.latestReading ?: OrientationReading()).snappedForCapture()
+            // Tell CameraX the nearest cardinal hold right at shutter time so the HAL (or CameraX
+            // quirk path) handles the 90° step while CanonicalPhotoOrientation levels any residual
+            // roll tilt (within ±45°) on the full 4:3 frame before center-cropping to 1:1.
             imageCapture.targetRotation = captureReading.hold.surfaceRotation
 
             imageCapture.takePicture(
                 outputOptions, cameraExecutor, object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                         cameraControl.enableTorch(false)
-                        // Canonicalize on cameraExecutor BEFORE preview / AI / attach so every
-                        // consumer (3-class app, 3-class server, binary app, review UI, doctor
-                        // web viewer) sees the exact same canonical file on every phone model.
+                        // Canonicalize + level any residual roll tilt + center-crop 4:3 -> 1:1 on
+                        // cameraExecutor BEFORE preview / AI / attach so every consumer (3-class
+                        // app, 3-class server, binary app, review UI, doctor web viewer) sees the
+                        // exact same level canonical file on every phone model.
                         val canonicalResult =
-                            CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(file)
+                            CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(
+                                file = file,
+                                signedTiltCwDeg = captureReading.signedTiltDeg,
+                            )
                         if (!canonicalResult.succeeded) {
                             PostHogAnalytics.captureError(
                                 "CameraxLauncherFragment",
@@ -798,6 +791,7 @@ class CameraxLauncherFragment : DialogFragment() {
                                 orientationKnown = captureReading.orientationKnown,
                                 halExifOrientation = canonicalResult.originalExifOrientation,
                                 canonicalTurnDeg = canonicalResult.appliedRotateCwDegrees,
+                                appliedDeTiltDeg = canonicalResult.appliedDeTiltCwDegrees.roundToInt(),
                             )
                         lifecycleScope.launch {
                             if (!isAdded) return@launch

@@ -190,11 +190,12 @@ class CameraxLauncherViewModelTest {
         val meta =
             CaptureOrientationMetadata(
                 hold = CaptureHold.LANDSCAPE_LEFT,
-                tiltFromHoldDeg = 4,
+                tiltFromHoldDeg = 12,
                 isFlat = false,
                 orientationKnown = true,
                 halExifOrientation = 1,
                 canonicalTurnDeg = 270,
+                appliedDeTiltDeg = -12,
             )
         viewModel.onCaptureSaved("/data/IMG_1.jpeg", meta)
         assertEquals(0, viewModel.uiState.value.previewVersion)
@@ -219,11 +220,12 @@ class CameraxLauncherViewModelTest {
                 deviceMetrics = emptyMap(),
             )
         assertEquals("landscape_left", props[PostHogAnalytics.Props.CAPTURE_HOLD])
-        assertEquals(4, props[PostHogAnalytics.Props.CAPTURE_TILT_DEG])
+        assertEquals(12, props[PostHogAnalytics.Props.CAPTURE_TILT_DEG])
         assertEquals(false, props[PostHogAnalytics.Props.CAPTURE_IS_FLAT])
         assertEquals(true, props[PostHogAnalytics.Props.CAPTURE_ORIENTATION_KNOWN])
         assertEquals(1, props[PostHogAnalytics.Props.CAPTURE_HAL_EXIF_ORIENTATION])
         assertEquals(270, props[PostHogAnalytics.Props.CAPTURE_CANONICAL_TURN_DEG])
+        assertEquals(-12, props[PostHogAnalytics.Props.CAPTURE_DETILT_DEG])
         assertEquals(1, props[PostHogAnalytics.Props.CAPTURE_MANUAL_ROTATE_COUNT])
 
         viewModel.onRetake()

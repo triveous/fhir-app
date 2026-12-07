@@ -167,6 +167,7 @@ object PostHogAnalytics {
         const val CAPTURE_ORIENTATION_KNOWN = "capture_orientation_known"
         const val CAPTURE_HAL_EXIF_ORIENTATION = "capture_hal_exif_orientation"
         const val CAPTURE_CANONICAL_TURN_DEG = "capture_canonical_turn_deg"
+        const val CAPTURE_DETILT_DEG = "capture_detilt_deg"
         const val CAPTURE_MANUAL_ROTATE_COUNT = "capture_manual_rotate_count"
         const val SYNC_STATUS = "sync_status"
         const val SYNC_DURATION_MS = "sync_duration_ms"

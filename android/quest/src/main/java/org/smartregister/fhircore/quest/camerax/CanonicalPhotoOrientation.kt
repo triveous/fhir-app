@@ -19,10 +19,18 @@ package org.smartregister.fhircore.quest.camerax
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
 import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.MatOfInt
+import org.opencv.core.Point
+import org.opencv.core.Rect
+import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
+import org.opencv.imgproc.Imgproc
 import org.smartregister.fhircore.quest.util.OpenCVUtils
 import timber.log.Timber
 
@@ -64,6 +72,35 @@ object CanonicalPhotoOrientation {
     const val REENCODE_JPEG_QUALITY = 95
 
     /**
+     * Minimum residual roll tilt (degrees) that triggers continuous affine leveling. Below this
+     * threshold the phone is already straight and we skip bicubic resampling to keep pixels crisp.
+     */
+    const val MIN_DETILT_DEG = 1.5f
+
+    /** Maximum residual roll tilt allowed for continuous leveling (clamped to ±45°). */
+    const val MAX_DETILT_DEG = 45f
+
+    /**
+     * Safety margin (pixels) subtracted from the theoretical inscribed square so the 4×4 tap
+     * radius of [Imgproc.INTER_CUBIC] never touches a synthetic border pixel at the four corners.
+     */
+    private const val CUBIC_BORDER_MARGIN_PX = 4
+
+    /**
+     * Largest centered upright square side (in pixels) that fits 100% inside a [width] × [height]
+     * image after rotating by [tiltDeg] degrees, leaving zero synthetic/blurred corner pixels.
+     */
+    fun inscribedSquareSide(width: Int, height: Int, tiltDeg: Float): Int {
+        val minSide = min(width, height)
+        val absDeg = abs(tiltDeg)
+        if (absDeg < MIN_DETILT_DEG) return minSide
+        val rad = Math.toRadians(absDeg.toDouble())
+        val rawSide = (minSide / (cos(rad) + sin(rad))).toInt()
+        val safeSide = (rawSide - CUBIC_BORDER_MARGIN_PX).coerceAtLeast(1)
+        return min(minSide, safeSide)
+    }
+
+    /**
      * Pixel operation applied to raw stored pixels (decoded with EXIF ignored) before writing
      * [CANONICAL_EXIF_ORIENTATION]. [flipHorizontal] is applied first, then [rotateCwDegrees].
      */
@@ -79,6 +116,7 @@ object CanonicalPhotoOrientation {
     data class CanonicalizeResult(
         val originalExifOrientation: Int,
         val appliedRotateCwDegrees: Int,
+        val appliedDeTiltCwDegrees: Float = 0f,
         val wasModified: Boolean,
         val succeeded: Boolean,
     )
@@ -270,14 +308,27 @@ object CanonicalPhotoOrientation {
     }
 
     /**
-     * Canonicalizes [file] in place so its raw pixels are 90° CCW from upright and its EXIF
-     * orientation is `6` ([ExifInterface.ORIENTATION_ROTATE_90]).
+     * Canonicalizes [file] in place so:
+     * 1. Any quarter-turn (0/90/180/270°) or HAL difference is normalized to `(pixels = 90° CCW
+     *    from upright, EXIF = 6)`.
+     * 2. If [signedTiltCwDeg] is non-null and `|signedTiltCwDeg| >= MIN_DETILT_DEG`, continuously
+     *    levels the residual roll tilt on the full frame (at `scale = 1.0`, `INTER_CUBIC`,
+     *    `BORDER_REPLICATE`) BEFORE center-cropping to a 1:1 square — keeping scale/framing
+     *    identical to an untilted shot while using the full 4:3 sensor pixels along the long axis.
+     * 3. If the frame is rectangular (e.g. full 4:3 capture), crops the exact center square
+     *    (`min(w, h) × min(w, h)`) matching the 1:1 live preview.
      *
-     * Leaves [file] byte-identical when its EXIF orientation is already `6`. On any I/O or decode
-     * error, leaves the original [file] untouched and returns `succeeded = false`.
+     * Leaves [file] byte-identical when it is already square, has `EXIF = 6`, and needs no
+     * de-tilting. On any I/O or decode error, leaves the original [file] untouched and returns
+     * `succeeded = false`.
+     *
+     * @param signedTiltCwDeg Signed clockwise tilt of the phone relative to its snapped cardinal
+     *   hold (positive = phone tilted CW → scene appears tilted CCW → image is rotated CW by this
+     *   angle to level it). Pass `null` or `0f` when flat/unknown or to skip continuous leveling.
      */
     fun canonicalizeToMotoG34Portrait(
         file: File,
+        signedTiltCwDeg: Float? = null,
         jpegQuality: Int = REENCODE_JPEG_QUALITY,
         exifCodec: ExifOrientationCodec = AndroidExifOrientationCodec,
     ): CanonicalizeResult {
@@ -289,27 +340,34 @@ object CanonicalPhotoOrientation {
                 return CanonicalizeResult(
                     originalExifOrientation = ExifInterface.ORIENTATION_UNDEFINED,
                     appliedRotateCwDegrees = 0,
+                    appliedDeTiltCwDegrees = 0f,
                     wasModified = false,
                     succeeded = false,
                 )
             }
 
         val transform = transformToCanonical(originalOrientation)
-        if (transform.isNoOp) {
-            return CanonicalizeResult(
-                originalExifOrientation = originalOrientation,
-                appliedRotateCwDegrees = 0,
-                wasModified = false,
-                succeeded = true,
-            )
-        }
+        val clampedTilt =
+            signedTiltCwDeg
+                ?.takeIf { !it.isNaN() && abs(it) >= MIN_DETILT_DEG }
+                ?.coerceIn(-MAX_DETILT_DEG, MAX_DETILT_DEG)
+                ?: 0f
 
-        val ok = rewritePixelsWithCanonicalExif(file, transform, jpegQuality, exifCodec)
+        val outcome =
+            rewritePixelsWithCanonicalExif(
+                file = file,
+                transform = transform,
+                deTiltCwDegrees = clampedTilt,
+                cropToCenterSquare = true,
+                jpegQuality = jpegQuality,
+                exifCodec = exifCodec,
+            )
         return CanonicalizeResult(
             originalExifOrientation = originalOrientation,
-            appliedRotateCwDegrees = if (ok) transform.rotateCwDegrees else 0,
-            wasModified = ok,
-            succeeded = ok,
+            appliedRotateCwDegrees = if (outcome.succeeded) transform.rotateCwDegrees else 0,
+            appliedDeTiltCwDegrees = if (outcome.succeeded) clampedTilt else 0f,
+            wasModified = outcome.wasModified,
+            succeeded = outcome.succeeded,
         )
     }
 
@@ -329,18 +387,28 @@ object CanonicalPhotoOrientation {
         rewritePixelsWithCanonicalExif(
             file = file,
             transform = PixelTransform(flipHorizontal = false, rotateCwDegrees = 90),
+            deTiltCwDegrees = 0f,
+            cropToCenterSquare = false,
             jpegQuality = jpegQuality,
             exifCodec = exifCodec,
-        )
+        ).succeeded
+
+    private data class RewriteOutcome(val succeeded: Boolean, val wasModified: Boolean)
 
     private fun rewritePixelsWithCanonicalExif(
         file: File,
         transform: PixelTransform,
+        deTiltCwDegrees: Float,
+        cropToCenterSquare: Boolean,
         jpegQuality: Int,
         exifCodec: ExifOrientationCodec,
-    ): Boolean {
+    ): RewriteOutcome {
         // Ensure OpenCV native library is initialized via OpenCVUtils's init block.
         OpenCVUtils
+
+        // Fast path: when no quarter-turn and no de-tilt are requested, check whether the file is
+        // already square before doing any pixel decode/encode (keeps portrait 1:1 shots 0 ms no-op).
+        val needsDeTilt = abs(deTiltCwDegrees) >= MIN_DETILT_DEG
 
         // OpenCV's Imgcodecs.imwrite picks the encoder from the filename extension, so the temp
         // file MUST end in .jpeg (not .tmp).
@@ -348,6 +416,9 @@ object CanonicalPhotoOrientation {
         var sourceMat: Mat? = null
         var flippedMat: Mat? = null
         var rotatedMat: Mat? = null
+        var leveledMat: Mat? = null
+        var rotationMatrix: Mat? = null
+        var croppedView: Mat? = null
         try {
             sourceMat =
                 Imgcodecs.imread(
@@ -356,7 +427,12 @@ object CanonicalPhotoOrientation {
                 )
             if (sourceMat.empty()) {
                 Timber.e("Failed to decode JPEG for canonical rotation: %s", file.absolutePath)
-                return false
+                return RewriteOutcome(succeeded = false, wasModified = false)
+            }
+
+            val needsCrop = cropToCenterSquare && sourceMat.cols() != sourceMat.rows()
+            if (transform.isNoOp && !needsDeTilt && !needsCrop) {
+                return RewriteOutcome(succeeded = true, wasModified = false)
             }
 
             var current: Mat = sourceMat
@@ -388,20 +464,74 @@ object CanonicalPhotoOrientation {
                 current = rotatedMat
             }
 
+            if (needsDeTilt) {
+                // Phone tilted CW by +deTiltCwDegrees makes the scene lean CCW by +deTiltCwDegrees.
+                // Rotating the image CW by +deTiltCwDegrees levels it; in OpenCV's
+                // getRotationMatrix2D, positive angle is CCW, so we pass -deTiltCwDegrees.
+                // Immediately afterwards we crop to the largest inscribed square inside the rotated
+                // sensor bounds (inscribedSquareSide), so 100% of output pixels are genuine real
+                // camera pixels with zero blurred/streaked/synthetic corners (protecting both
+                // visual quality for doctors and the binary model's global grey-world white balance).
+                val center = Point(current.cols() / 2.0, current.rows() / 2.0)
+                rotationMatrix = Imgproc.getRotationMatrix2D(center, -deTiltCwDegrees.toDouble(), 1.0)
+                leveledMat = Mat()
+                Imgproc.warpAffine(
+                    current,
+                    leveledMat,
+                    rotationMatrix,
+                    Size(current.cols().toDouble(), current.rows().toDouble()),
+                    Imgproc.INTER_CUBIC,
+                    Core.BORDER_REPLICATE,
+                )
+                rotationMatrix.release()
+                rotationMatrix = null
+                if (current === rotatedMat) {
+                    rotatedMat.release()
+                    rotatedMat = null
+                } else if (current === flippedMat) {
+                    flippedMat.release()
+                    flippedMat = null
+                } else if (current === sourceMat) {
+                    sourceMat.release()
+                    sourceMat = null
+                }
+                current = leveledMat
+            }
+
+            val targetSide =
+                if (cropToCenterSquare) {
+                    inscribedSquareSide(current.cols(), current.rows(), if (needsDeTilt) deTiltCwDegrees else 0f)
+                } else {
+                    0
+                }
+            val outputMat: Mat =
+                if (cropToCenterSquare && (current.cols() != targetSide || current.rows() != targetSide)) {
+                    val x0 = (current.cols() - targetSide) / 2
+                    val y0 = (current.rows() - targetSide) / 2
+                    croppedView = Mat(current, Rect(x0, y0, targetSide, targetSide))
+                    croppedView
+                } else {
+                    current
+                }
+
             val encodeParams = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, jpegQuality)
             val wrote =
                 try {
-                    Imgcodecs.imwrite(tempFile.absolutePath, current, encodeParams)
+                    Imgcodecs.imwrite(tempFile.absolutePath, outputMat, encodeParams)
                 } finally {
                     encodeParams.release()
                 }
             if (!wrote || !tempFile.exists() || tempFile.length() == 0L) {
                 Timber.e("Failed to write rotated JPEG temp file: %s", tempFile.absolutePath)
                 tempFile.delete()
-                return false
+                return RewriteOutcome(succeeded = false, wasModified = false)
             }
 
-            // Release native pixel buffer before EXIF copy & rename.
+            // Release native pixel buffers before EXIF copy & rename.
+            croppedView?.release()
+            croppedView = null
+            leveledMat?.release()
+            leveledMat = null
             rotatedMat?.release()
             rotatedMat = null
             flippedMat?.release()
@@ -414,14 +544,17 @@ object CanonicalPhotoOrientation {
             if (!replaceAtomically(tempFile, file)) {
                 Timber.e("Failed to replace %s with rotated temp file", file.absolutePath)
                 tempFile.delete()
-                return false
+                return RewriteOutcome(succeeded = false, wasModified = false)
             }
-            return true
+            return RewriteOutcome(succeeded = true, wasModified = true)
         } catch (e: Exception) {
             Timber.e(e, "Canonical photo rotation failed for %s", file.absolutePath)
             tempFile.delete()
-            return false
+            return RewriteOutcome(succeeded = false, wasModified = false)
         } finally {
+            rotationMatrix?.release()
+            croppedView?.release()
+            leveledMat?.release()
             rotatedMat?.release()
             flippedMat?.release()
             sourceMat?.release()

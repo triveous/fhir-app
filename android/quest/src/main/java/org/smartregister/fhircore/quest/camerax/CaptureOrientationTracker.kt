@@ -90,6 +90,7 @@ data class OrientationReading(
     val hold: CaptureHold = CaptureHold.PORTRAIT,
     val signedTiltDeg: Float? = null,
     val tiltFromHoldDeg: Float? = null,
+    val exactDeviceAngleDeg: Float? = null,
     val isFlat: Boolean = false,
     val orientationKnown: Boolean = false,
 ) {
@@ -100,6 +101,24 @@ data class OrientationReading(
     /** True when the phone is comfortably level with a cardinal hold while not flat. */
     fun isLevel(toleranceDeg: Float = LEVEL_TOLERANCE_DEG): Boolean =
         !isFlat && tiltFromHoldDeg != null && tiltFromHoldDeg <= toleranceDeg
+
+    /**
+     * Snaps to the mathematically nearest cardinal hold (dropping UI hysteresis) right at shutter
+     * time so the residual [signedTiltDeg] is always within `[-45°, +45°]`, while preserving the
+     * exact total rotation (`hold.centerDeviceAngleDeg + signedTiltDeg == exactDeviceAngleDeg`).
+     * When flat or unknown, returns `this` unchanged with `signedTiltDeg = null`.
+     */
+    fun snappedForCapture(): OrientationReading {
+        val exact = exactDeviceAngleDeg ?: return this
+        if (isFlat || !orientationKnown) return this
+        val nearest = CaptureOrientationStateMachine.nearestHold(exact)
+        val residual = CaptureOrientationStateMachine.signedAngleDelta(exact, nearest.centerDeviceAngleDeg.toFloat())
+        return copy(
+            hold = nearest,
+            signedTiltDeg = residual,
+            tiltFromHoldDeg = abs(residual),
+        )
+    }
 
     companion object {
         const val LEVEL_TOLERANCE_DEG = 8f
@@ -145,6 +164,7 @@ class CaptureOrientationStateMachine(
                 current.copy(
                     signedTiltDeg = null,
                     tiltFromHoldDeg = null,
+                    exactDeviceAngleDeg = null,
                     isFlat = true,
                 )
             return current
@@ -168,6 +188,7 @@ class CaptureOrientationStateMachine(
                 current.copy(
                     signedTiltDeg = null,
                     tiltFromHoldDeg = null,
+                    exactDeviceAngleDeg = null,
                     isFlat = true,
                 )
             return current
@@ -194,6 +215,7 @@ class CaptureOrientationStateMachine(
                 hold = nextHold,
                 signedTiltDeg = signedTilt,
                 tiltFromHoldDeg = abs(signedTilt),
+                exactDeviceAngleDeg = deviceAngleDeg,
                 isFlat = false,
                 orientationKnown = true,
             )
