@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.util.AttributeSet
 import android.view.View
 import kotlin.math.abs
@@ -14,6 +15,9 @@ import kotlin.math.abs
  * 2. A minimal, non-blocking horizon level at the center that rotates to match any cardinal hold
  *    (portrait, landscape-left, landscape-right, upside-down) and hides automatically when the
  *    phone is pitched flat (e.g. floor-of-mouth or hard-palate shots).
+ * 3. When the phone is tilted enough to be leveled, a thin box showing exactly the area that will
+ *    be saved after leveling, with the rest of the preview dimmed. It stays level with the world
+ *    and shrinks as the tilt grows, so the health worker sees the crop before taking the photo.
  */
 class CustomGraphic @JvmOverloads constructor(
     context: Context,
@@ -43,8 +47,27 @@ class CustomGraphic @JvmOverloads constructor(
         style = Paint.Style.STROKE
     }
 
+    private val savedAreaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 255, 255, 255)
+        strokeWidth = 1.5f * density
+        strokeJoin = Paint.Join.ROUND
+        style = Paint.Style.STROKE
+    }
+
+    private val outsideSavedAreaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(110, 0, 0, 0)
+        style = Paint.Style.FILL
+    }
+
+    private val savedAreaPath = Path()
+    private val outsideSavedAreaPath = Path().apply { fillType = Path.FillType.EVEN_ODD }
+
     private var orientationReading: OrientationReading = OrientationReading()
     private var lastDrawnSignedTilt: Float = Float.NaN
+
+    // Tilt the capture would level right now: the same snapped value the shutter hands to
+    // CanonicalPhotoOrientation, so the box always matches the saved photo.
+    private var captureTiltDeg: Float? = null
 
     /** Updates the horizon level indicator, skipping redundant invalidates for tiny sensor jitter. */
     fun updateOrientation(reading: OrientationReading) {
@@ -61,8 +84,16 @@ class CustomGraphic @JvmOverloads constructor(
                 false
             }
 
+        val newCaptureTilt = reading.snappedForCapture().signedTiltDeg
+        // The box appears/disappears at MIN_DETILT_DEG; redraw on that edge even if the tilt moved
+        // less than REDRAW_THRESHOLD_DEG, so the box never disagrees with what will be saved.
+        val savedAreaToggled =
+            (CanonicalPhotoOrientation.effectiveDeTiltDeg(newCaptureTilt) == 0f) !=
+                (CanonicalPhotoOrientation.effectiveDeTiltDeg(captureTiltDeg) == 0f)
+
         orientationReading = reading
-        if (visibilityChanged || holdChanged || tiltChanged) {
+        captureTiltDeg = newCaptureTilt
+        if (visibilityChanged || holdChanged || tiltChanged || savedAreaToggled) {
             lastDrawnSignedTilt = newTilt
             invalidate()
         }
@@ -75,6 +106,8 @@ class CustomGraphic @JvmOverloads constructor(
         val thirdWidth = width / 3f
         val thirdHeight = height / 3f
 
+        drawSavedArea(canvas, width, height)
+
         // Rule-of-thirds grid
         for (i in 1..2) {
             canvas.drawLine(thirdWidth * i, 0f, thirdWidth * i, height, gridPaint)
@@ -84,6 +117,25 @@ class CustomGraphic @JvmOverloads constructor(
         }
 
         drawHorizonLevel(canvas, width / 2f, height / 2f)
+    }
+
+    /** Outlines the area that will be saved after leveling and dims the rest of the preview. */
+    private fun drawSavedArea(canvas: Canvas, width: Float, height: Float) {
+        val corners =
+            CanonicalPhotoOrientation.savedAreaCornersOnPreview(minOf(width, height), captureTiltDeg)
+                ?: return
+        val cx = width / 2f
+        val cy = height / 2f
+        savedAreaPath.rewind()
+        savedAreaPath.moveTo(cx + corners[0], cy + corners[1])
+        for (i in 1..3) savedAreaPath.lineTo(cx + corners[2 * i], cy + corners[2 * i + 1])
+        savedAreaPath.close()
+
+        outsideSavedAreaPath.rewind()
+        outsideSavedAreaPath.addRect(0f, 0f, width, height, Path.Direction.CW)
+        outsideSavedAreaPath.addPath(savedAreaPath)
+        canvas.drawPath(outsideSavedAreaPath, outsideSavedAreaPaint)
+        canvas.drawPath(savedAreaPath, savedAreaPaint)
     }
 
     private fun drawHorizonLevel(canvas: Canvas, cx: Float, cy: Float) {

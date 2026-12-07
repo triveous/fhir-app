@@ -87,6 +87,51 @@ object CanonicalPhotoOrientation {
     private const val CUBIC_BORDER_MARGIN_PX = 4
 
     /**
+     * The roll tilt (degrees) that [canonicalizeToMotoG34Portrait] actually levels for a capture
+     * reading of [signedTiltCwDeg]: `0` when null, NaN or below [MIN_DETILT_DEG], otherwise
+     * clamped to ±[MAX_DETILT_DEG]. The camera preview's crop box uses this too, so the box and
+     * the saved photo always agree.
+     */
+    fun effectiveDeTiltDeg(signedTiltCwDeg: Float?): Float =
+        signedTiltCwDeg
+            ?.takeIf { !it.isNaN() && abs(it) >= MIN_DETILT_DEG }
+            ?.coerceIn(-MAX_DETILT_DEG, MAX_DETILT_DEG)
+            ?: 0f
+
+    /**
+     * Corners of the area that will be saved, as seen on the square live preview, for a capture at
+     * [signedTiltCwDeg] (the capture-time reading, see [OrientationReading.snappedForCapture]).
+     *
+     * Leveling rotates the frame and keeps the largest centered square of real pixels
+     * ([inscribedSquareSide]). On the preview, which shows the unleveled centre square of the
+     * sensor, that area is a square level with the real-world horizon (turned by `-tilt`, like the
+     * horizon bar), of side `previewSide / (cos + sin)`, whose corners touch the preview's edges.
+     *
+     * @return `[x0, y0, x1, y1, x2, y2, x3, y3]` relative to the preview centre in preview pixels
+     *   (y down), in the order top-left, top-right, bottom-right, bottom-left of the saved photo;
+     *   or `null` when no leveling happens and the whole preview is saved.
+     */
+    fun savedAreaCornersOnPreview(previewSide: Float, signedTiltCwDeg: Float?): FloatArray? {
+        val tiltDeg = effectiveDeTiltDeg(signedTiltCwDeg)
+        if (tiltDeg == 0f) return null
+        val rad = Math.toRadians(tiltDeg.toDouble())
+        val c = cos(rad)
+        val s = sin(rad)
+        val half = previewSide / (cos(abs(rad)) + sin(abs(rad))) / 2.0
+        val unit = listOf(-1.0 to -1.0, 1.0 to -1.0, 1.0 to 1.0, -1.0 to 1.0)
+        val out = FloatArray(8)
+        unit.forEachIndexed { i, (ux, uy) ->
+            val x = ux * half
+            val y = uy * half
+            // Turn by -tilt on screen (y down): the area stays level with the world while the
+            // phone is tilted by +tilt clockwise.
+            out[2 * i] = (x * c + y * s).toFloat()
+            out[2 * i + 1] = (-x * s + y * c).toFloat()
+        }
+        return out
+    }
+
+    /**
      * Largest centered upright square side (in pixels) that fits 100% inside a [width] × [height]
      * image after rotating by [tiltDeg] degrees, leaving zero synthetic/blurred corner pixels.
      */
@@ -347,11 +392,7 @@ object CanonicalPhotoOrientation {
             }
 
         val transform = transformToCanonical(originalOrientation)
-        val clampedTilt =
-            signedTiltCwDeg
-                ?.takeIf { !it.isNaN() && abs(it) >= MIN_DETILT_DEG }
-                ?.coerceIn(-MAX_DETILT_DEG, MAX_DETILT_DEG)
-                ?: 0f
+        val clampedTilt = effectiveDeTiltDeg(signedTiltCwDeg)
 
         val outcome =
             rewritePixelsWithCanonicalExif(

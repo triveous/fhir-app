@@ -343,6 +343,129 @@ class CanonicalPhotoOrientationTest {
         }
     }
 
+    @Test
+    fun previewCropBoxIsAbsentWhenNothingIsLeveled() {
+        assertEquals(null, CanonicalPhotoOrientation.savedAreaCornersOnPreview(1000f, null))
+        assertEquals(null, CanonicalPhotoOrientation.savedAreaCornersOnPreview(1000f, Float.NaN))
+        assertEquals(null, CanonicalPhotoOrientation.savedAreaCornersOnPreview(1000f, 1.0f))
+        assertEquals(null, CanonicalPhotoOrientation.savedAreaCornersOnPreview(1000f, -1.4f))
+    }
+
+    @Test
+    fun previewCropBoxShrinksWithTiltAndTouchesPreviewEdges() {
+        val previewSide = 1000f
+        for (tilt in listOf(3f, -3f, 8f, -15f, 30f, 45f, 60f)) {
+            val corners = CanonicalPhotoOrientation.savedAreaCornersOnPreview(previewSide, tilt)!!
+            val xs = (0 until 4).map { corners[2 * it] }
+            val ys = (0 until 4).map { corners[2 * it + 1] }
+            // Every corner lies on the preview's edge: the largest square of real pixels.
+            assertEquals("tilt=$tilt", previewSide / 2, xs.maxOf { kotlin.math.abs(it) }, 0.5f)
+            assertEquals("tilt=$tilt", previewSide / 2, ys.maxOf { kotlin.math.abs(it) }, 0.5f)
+            // Same side length the capture keeps (beyond 45° the capture clamps, so does the box).
+            val clamped = CanonicalPhotoOrientation.effectiveDeTiltDeg(tilt)
+            val rad = Math.toRadians(kotlin.math.abs(clamped).toDouble())
+            val expectedSide = previewSide / (kotlin.math.cos(rad) + kotlin.math.sin(rad))
+            val side = kotlin.math.hypot(xs[1] - xs[0], ys[1] - ys[0])
+            assertEquals("tilt=$tilt", expectedSide.toFloat(), side, 0.5f)
+        }
+    }
+
+    @Test
+    fun previewCropBoxOutlinesExactlyWhatTheLeveledPhotoKeeps() {
+        assumeOpenCv()
+        // Real-world scene with a dot near each corner of the square the capture will keep, in the
+        // saved photo's upright orientation: TL=Red, TR=Green, BR=Blue, BL=Yellow.
+        val worldSize = 320
+        val cx = worldSize / 2.0
+        val cy = worldSize / 2.0
+        val sensorW = 240
+        val sensorH = 180
+        for (tiltDeg in listOf(-30f, -15f, -8f, -3f, 3f, 8f, 15f, 30f)) {
+            val keptSide = CanonicalPhotoOrientation.inscribedSquareSide(sensorW, sensorH, tiltDeg)
+            val d = keptSide / 2.0 * 0.8
+            val world = Mat(worldSize, worldSize, CvType.CV_8UC3, Scalar(30.0, 30.0, 30.0))
+            Imgproc.circle(world, Point(cx - d, cy - d), 9, Scalar(0.0, 0.0, 255.0), -1)
+            Imgproc.circle(world, Point(cx + d, cy - d), 9, Scalar(0.0, 255.0, 0.0), -1)
+            Imgproc.circle(world, Point(cx + d, cy + d), 9, Scalar(255.0, 0.0, 0.0), -1)
+            Imgproc.circle(world, Point(cx - d, cy + d), 9, Scalar(0.0, 255.0, 255.0), -1)
+
+            // Portrait hold tilted by tiltDeg, simulated exactly as in the 4-holds test above.
+            val mCam = Imgproc.getRotationMatrix2D(Point(cx, cy), tiltDeg + 90.0, 1.0)
+            val rotatedWorld = Mat()
+            try {
+                Imgproc.warpAffine(
+                    world,
+                    rotatedWorld,
+                    mCam,
+                    Size(worldSize.toDouble(), worldSize.toDouble()),
+                    Imgproc.INTER_CUBIC,
+                )
+                val sensorFrame =
+                    Mat(
+                        rotatedWorld,
+                        Rect((worldSize - sensorW) / 2, (worldSize - sensorH) / 2, sensorW, sensorH),
+                    )
+                val file = writeJpegWithExif(sensorFrame, ExifInterface.ORIENTATION_ROTATE_90)
+                sensorFrame.release()
+
+                // The live preview: the unleveled centre square of the upright frame.
+                val uprightFrame = OpenCVUtils.readBgr(file.absolutePath, applyExifRotation = true)!!
+                val previewSide = minOf(uprightFrame.cols(), uprightFrame.rows())
+                val preview =
+                    Mat(
+                        uprightFrame,
+                        Rect(
+                            (uprightFrame.cols() - previewSide) / 2,
+                            (uprightFrame.rows() - previewSide) / 2,
+                            previewSide,
+                            previewSide,
+                        ),
+                    )
+                val corners =
+                    CanonicalPhotoOrientation.savedAreaCornersOnPreview(previewSide.toFloat(), tiltDeg)!!
+
+                val saved =
+                    CanonicalPhotoOrientation.canonicalizeToMotoG34Portrait(
+                        file = file,
+                        signedTiltCwDeg = tiltDeg,
+                        exifCodec = jvmExif,
+                    )
+                assertTrue(saved.succeeded)
+                val upright = OpenCVUtils.readBgr(file.absolutePath, applyExifRotation = true)!!
+                try {
+                    val expected = listOf("R", "G", "B", "Y")
+                    val half = upright.cols() / 2.0
+                    val unit = listOf(-1 to -1, 1 to -1, 1 to 1, -1 to 1)
+                    for (i in 0 until 4) {
+                        // The saved photo really has the dots at its corners...
+                        val (ux, uy) = unit[i]
+                        assertEquals(
+                            "tilt=$tiltDeg saved corner $i",
+                            expected[i],
+                            colorAt(upright, (half + ux * half * 0.8).toInt(), (half + uy * half * 0.8).toInt()),
+                        )
+                        // ...and the box drawn on the preview points at the same dots.
+                        val px = previewSide / 2.0 + corners[2 * i] * 0.8
+                        val py = previewSide / 2.0 + corners[2 * i + 1] * 0.8
+                        assertEquals(
+                            "tilt=$tiltDeg preview box corner $i",
+                            expected[i],
+                            colorAt(preview, px.toInt(), py.toInt()),
+                        )
+                    }
+                } finally {
+                    upright.release()
+                    preview.release()
+                    uprightFrame.release()
+                }
+            } finally {
+                mCam.release()
+                rotatedWorld.release()
+                world.release()
+            }
+        }
+    }
+
     private fun colorAt(mat: Mat, x: Int, y: Int): String {
         val bgr = mat.get(y, x)
         val b = bgr[0]
