@@ -17,8 +17,11 @@
 package org.smartregister.fhircore.quest.util
 
 import android.location.Location
+import io.mockk.every
+import io.mockk.mockk
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import org.junit.Test
 
 class ResourceUtilsTest {
@@ -38,5 +41,22 @@ class ResourceUtilsTest {
     assertEquals(location.longitude.toBigDecimal(), locationResource.position.longitude)
     assertEquals(location.latitude.toBigDecimal(), locationResource.position.latitude)
     assertEquals(location.altitude.toBigDecimal(), locationResource.position.altitude)
+  }
+
+  @Test
+  fun testNonFiniteGpsCoordinatesDoNotThrowNumberFormatException() {
+    val location =
+      mockk<Location> {
+        every { longitude } returns Double.NaN
+        every { latitude } returns Double.POSITIVE_INFINITY
+        every { altitude } returns Double.NEGATIVE_INFINITY
+      }
+
+    val locationResource = ResourceUtils.createFhirLocationFromGpsLocation(location)
+
+    assertNotNull(locationResource.id)
+    assertNull(locationResource.position.latitude)
+    assertNull(locationResource.position.longitude)
+    assertNull(locationResource.position.altitude)
   }
 }

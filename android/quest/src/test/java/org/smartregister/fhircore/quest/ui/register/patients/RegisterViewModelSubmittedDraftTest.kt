@@ -108,6 +108,25 @@ class RegisterViewModelSubmittedDraftTest {
     }
 
     @Test
+    fun `opening a draft leaves it in shared preferences so a crash never loses it`() =
+        runTest(testDispatcher) {
+            val draftId = storeDrafts("draft-1").single()
+            val viewModel = createViewModel()
+
+            viewModel.markDraftOpened(draftId)
+            advanceUntilIdle()
+
+            // Even if the app crashes before submission commits, the draft remains in storage
+            // and is still returned without duplicates.
+            val freshViewModel = createViewModel()
+            freshViewModel.getAllDraftResponses()
+            advanceUntilIdle()
+
+            assertEquals(1, freshViewModel.allSavedDraftResponse.value.size)
+            assertEquals("draft-1", freshViewModel.allSavedDraftResponse.value.single().id.removePrefix("QuestionnaireResponse/"))
+        }
+
+    @Test
     fun `submitting a draft drops it from the rendered list before any storage work runs`() =
         runTest(testDispatcher) {
             val draftId = storeDrafts("draft-1").single()
@@ -116,11 +135,10 @@ class RegisterViewModelSubmittedDraftTest {
             advanceUntilIdle()
             assertEquals(1, viewModel.allSavedDraftResponse.value.size)
 
-            // Opening the draft is what takes it out of shared preferences.
-            viewModel.deleteIfNotOldDraft(draftId)
+            viewModel.markDraftOpened(draftId)
             advanceUntilIdle()
 
-            viewModel.purgeSubmittedDraft()
+            viewModel.purgeSubmittedDraft(draftId)
 
             // Synchronous: getAllDraftResponses() is async, and that gap is the window QA tapped.
             assertTrue(
@@ -130,6 +148,9 @@ class RegisterViewModelSubmittedDraftTest {
 
             advanceUntilIdle()
             assertTrue(viewModel.allSavedDraftResponse.value.isEmpty())
+            val parser = FhirContext.forR4Cached().newJsonParser()
+            val remaining = parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))
+            assertTrue(remaining?.entry.isNullOrEmpty())
         }
 
     @Test
@@ -138,10 +159,10 @@ class RegisterViewModelSubmittedDraftTest {
             engineHolds(QuestionnaireResponseStatus.INPROGRESS)
             val draftId = storeDrafts("draft-1").single()
             val viewModel = createViewModel()
-            viewModel.deleteIfNotOldDraft(draftId)
+            viewModel.markDraftOpened(draftId)
             advanceUntilIdle()
 
-            viewModel.purgeSubmittedDraft()
+            viewModel.purgeSubmittedDraft(draftId)
             advanceUntilIdle()
 
             coVerify {
@@ -166,10 +187,10 @@ class RegisterViewModelSubmittedDraftTest {
             engineHolds(QuestionnaireResponseStatus.COMPLETED)
             val draftId = storeDrafts("draft-1").single()
             val viewModel = createViewModel()
-            viewModel.deleteIfNotOldDraft(draftId)
+            viewModel.markDraftOpened(draftId)
             advanceUntilIdle()
 
-            viewModel.purgeSubmittedDraft()
+            viewModel.purgeSubmittedDraft(draftId)
             advanceUntilIdle()
 
             coVerify(exactly = 0) { registerRepository.delete(any(), any(), any()) }
@@ -194,25 +215,48 @@ class RegisterViewModelSubmittedDraftTest {
      * abandoned draft down with it — that would delete work the user still expects to find.
      */
     @Test
-    fun `a draft that was abandoned rather than submitted is left alone`() =
+    fun `a draft that was abandoned rather than submitted is left alone when an unrelated case submits`() =
         runTest(testDispatcher) {
-            val viewModel = createViewModel()
-            viewModel.deleteIfNotOldDraft("QuestionnaireResponse/draft-1")
-            advanceUntilIdle()
-            // Backing out re-saves the draft, so it is in shared preferences again by submit time.
             storeDrafts("draft-1")
+            val viewModel = createViewModel()
+            viewModel.markDraftOpened("QuestionnaireResponse/draft-1")
+            viewModel.getAllDraftResponses()
+            advanceUntilIdle()
 
-            viewModel.purgeSubmittedDraft()
+            viewModel.purgeSubmittedDraft("QuestionnaireResponse/fresh-case-2")
             advanceUntilIdle()
 
             coVerify(exactly = 0) {
                 registerRepository.delete(any(), any(), any())
             }
             assertEquals(
-                "The abandoned draft must come back after the optimistic trim",
+                "The abandoned draft must remain when an unrelated case submits",
                 1,
                 viewModel.allSavedDraftResponse.value.size,
             )
+        }
+
+    @Test
+    fun `getAllDraftResponses deduplicates drafts present in both shared preferences and engine`() =
+        runTest(testDispatcher) {
+            storeDrafts("draft-1")
+            coEvery { fhirEngine.search<QuestionnaireResponse>(any()) } returns
+                listOf(
+                    com.google.android.fhir.SearchResult(
+                        resource =
+                            QuestionnaireResponse().apply {
+                                id = "draft-1"
+                                status = QuestionnaireResponseStatus.INPROGRESS
+                            },
+                        included = emptyMap(),
+                        revIncluded = emptyMap(),
+                    ),
+                )
+            val viewModel = createViewModel()
+            viewModel.getAllDraftResponses()
+            advanceUntilIdle()
+
+            assertEquals(1, viewModel.allSavedDraftResponse.value.size)
         }
 
     @Test

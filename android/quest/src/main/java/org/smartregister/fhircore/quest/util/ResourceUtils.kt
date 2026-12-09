@@ -30,9 +30,9 @@ object ResourceUtils {
       id = UUID.randomUUID().toString()
       position =
         Location.LocationPositionComponent().apply {
-          latitude = gpsLocation.latitude.toBigDecimal()
-          longitude = gpsLocation.longitude.toBigDecimal()
-          altitude = gpsLocation.altitude.toBigDecimal()
+          if (gpsLocation.latitude.isFinite()) latitude = gpsLocation.latitude.toBigDecimal()
+          if (gpsLocation.longitude.isFinite()) longitude = gpsLocation.longitude.toBigDecimal()
+          if (gpsLocation.altitude.isFinite()) altitude = gpsLocation.altitude.toBigDecimal()
         }
     }
   }

@@ -1,0 +1,365 @@
+/*
+ * Copyright 2021-2026 Ona Systems, Inc
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.smartregister.fhircore.quest.ui.questionnaire
+
+import android.app.Application
+import android.content.Context
+import android.os.Build
+import androidx.lifecycle.viewModelScope
+import androidx.test.core.app.ApplicationProvider
+import ca.uhn.fhir.context.FhirContext
+import com.google.android.fhir.FhirEngine
+import com.google.android.fhir.datacapture.mapping.ResourceMapper
+import com.google.android.fhir.db.ResourceNotFoundException
+import com.google.gson.Gson
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.just
+import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.runs
+import io.mockk.spyk
+import io.mockk.unmockkObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.hl7.fhir.r4.model.Attachment
+import org.hl7.fhir.r4.model.Bundle
+import org.hl7.fhir.r4.model.Enumerations
+import org.hl7.fhir.r4.model.HumanName
+import org.hl7.fhir.r4.model.Patient
+import org.hl7.fhir.r4.model.Questionnaire
+import org.hl7.fhir.r4.model.QuestionnaireResponse
+import org.hl7.fhir.r4.model.ResourceType
+import org.hl7.fhir.r4.model.StringType
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.smartregister.fhircore.engine.configuration.ConfigurationRegistry
+import org.smartregister.fhircore.engine.configuration.QuestionnaireConfig
+import org.smartregister.fhircore.engine.data.local.DefaultRepository
+import org.smartregister.fhircore.engine.rulesengine.ResourceDataRulesExecutor
+import org.smartregister.fhircore.engine.sync.SyncBroadcaster
+import org.smartregister.fhircore.engine.task.FhirCarePlanGenerator
+import org.smartregister.fhircore.engine.util.DispatcherProvider
+import org.smartregister.fhircore.engine.util.SecureSharedPreference
+import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
+import org.smartregister.fhircore.engine.util.UploadedDocumentReferenceLedger
+import org.smartregister.fhircore.engine.util.fhirpath.FhirPathDataExtractor
+import org.smartregister.fhircore.engine.util.helper.TransformSupportServices
+import org.smartregister.fhircore.quest.util.DraftsUtils.getAllDraftsJsonFromSharedPreferences
+import org.smartregister.fhircore.quest.util.DraftsUtils.parseDraftResponses
+
+private const val PATIENT_GIVEN_NAME_LINK_ID = "patient-name-given"
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, manifest = Config.NONE, sdk = [Build.VERSION_CODES.Q])
+class QuestionnaireDraftAndSubmissionSafetyTest {
+
+  private val testDispatcher = StandardTestDispatcher()
+  private val context: Context = ApplicationProvider.getApplicationContext()
+  private val parser = FhirContext.forR4Cached().newJsonParser()
+  private val fhirEngine: FhirEngine = mockk(relaxed = true)
+  private val defaultRepository: DefaultRepository = mockk(relaxed = true)
+  private val uploadedDocumentReferenceLedger: UploadedDocumentReferenceLedger = mockk(relaxed = true)
+  private lateinit var sharedPreferencesHelper: SharedPreferencesHelper
+  private lateinit var viewModel: QuestionnaireViewModel
+
+  @Before
+  fun setUp() {
+    Dispatchers.setMain(testDispatcher)
+    sharedPreferencesHelper = SharedPreferencesHelper(context, Gson())
+    sharedPreferencesHelper.prefs.edit().clear().commit()
+    coEvery { fhirEngine.search<QuestionnaireResponse>(any()) } returns emptyList()
+    coEvery { fhirEngine.get(ResourceType.QuestionnaireResponse, any()) } throws
+      ResourceNotFoundException("QuestionnaireResponse", "draft-1")
+
+    viewModel =
+      spyk(
+        QuestionnaireViewModel(
+          defaultRepository = defaultRepository,
+          dispatcherProvider =
+            object : DispatcherProvider {
+              override fun io() = testDispatcher
+
+              override fun main() = testDispatcher
+
+              override fun default() = testDispatcher
+            },
+          fhirCarePlanGenerator = mockk<FhirCarePlanGenerator>(relaxed = true),
+          resourceDataRulesExecutor = mockk<ResourceDataRulesExecutor>(relaxed = true),
+          transformSupportServices = mockk<TransformSupportServices>(relaxed = true),
+          sharedPreferencesHelper = sharedPreferencesHelper,
+          secureSharedPreference =
+            mockk<SecureSharedPreference>(relaxed = true) {
+              every { getPractitionerUserId() } returns "practitioner-1"
+            },
+          fhirOperator = mockk(relaxed = true),
+          fhirPathDataExtractor = mockk<FhirPathDataExtractor>(relaxed = true),
+          configurationRegistry = mockk<ConfigurationRegistry>(relaxed = true),
+          syncBroadcaster = mockk<SyncBroadcaster>(relaxed = true),
+          fhirEngine = fhirEngine,
+          uploadedDocumentReferenceLedger = uploadedDocumentReferenceLedger,
+        ),
+      )
+  }
+
+  @After
+  fun tearDown() {
+    runCatching { unmockkObject(ResourceMapper) }
+    viewModel.viewModelScope.cancel()
+    Dispatchers.resetMain()
+  }
+
+  @Test
+  fun `reopening and saving a draft updates in place with no duplicate entries across qualified and unqualified ids`() =
+    runTest(testDispatcher) {
+      var firstSaved = false
+      viewModel.saveDraftQuestionnaire(
+        registrationResponse(id = "QuestionnaireResponse/draft-1", givenName = "First"),
+      ) {
+        firstSaved = it
+      }
+      advanceUntilIdle()
+      assertTrue(firstSaved)
+
+      var secondSaved = false
+      viewModel.saveDraftQuestionnaire(
+        registrationResponse(id = "draft-1", givenName = "Updated"),
+      ) {
+        secondSaved = it
+      }
+      advanceUntilIdle()
+      assertTrue(secondSaved)
+
+      val stored =
+        parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))
+      assertEquals(1, stored?.entry?.size ?: 0)
+      val savedResponse = stored!!.entry.single().resource as QuestionnaireResponse
+      val savedName =
+        savedResponse.item
+          .first { it.linkId == PATIENT_GIVEN_NAME_LINK_ID }
+          .answer
+          .first()
+          .value
+          .primitiveValue()
+      assertEquals("Updated", savedName)
+    }
+
+  @Test
+  fun `handleQuestionnaireSubmission removes draft after saveExtractedResources commits without deleting COMPLETED response`() =
+    runTest(testDispatcher) {
+      viewModel.saveDraftQuestionnaire(
+        registrationResponse(id = "QuestionnaireResponse/draft-1", givenName = "Asha"),
+      )
+      advanceUntilIdle()
+
+      val questionnaire = registrationQuestionnaire()
+      val config = QuestionnaireConfig(id = "q-reg", saveDraft = true, saveQuestionnaireResponse = true)
+      val submittedResponse = registrationResponse(id = "draft-1", givenName = "Asha")
+      val extractedPatient =
+        Patient().apply {
+          id = "patient-1"
+          addName(HumanName().addGiven("Asha"))
+          gender = Enumerations.AdministrativeGender.FEMALE
+        }
+
+      mockkObject(ResourceMapper)
+      coEvery {
+        ResourceMapper.extract(
+          questionnaire = questionnaire,
+          questionnaireResponse = submittedResponse,
+          structureMapExtractionContext = any(),
+        )
+      } returns Bundle().apply { addEntry(Bundle.BundleEntryComponent().apply { resource = extractedPatient }) }
+
+      coEvery { fhirEngine.get(ResourceType.QuestionnaireResponse, "draft-1") } returns
+        QuestionnaireResponse().apply {
+          id = "draft-1"
+          status = QuestionnaireResponse.QuestionnaireResponseStatus.COMPLETED
+        }
+
+      var succeeded = false
+      viewModel.handleQuestionnaireSubmission(
+        questionnaire = questionnaire,
+        currentQuestionnaireResponse = submittedResponse,
+        questionnaireConfig = config,
+        actionParameters = emptyList(),
+        context = context,
+        draftResourceId = "draft-1",
+      ) { _, _ ->
+        succeeded = true
+      }
+      advanceUntilIdle()
+
+      assertTrue(succeeded)
+      val remaining =
+        parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))
+      assertTrue(
+        "Submitted draft must be removed from SharedPreferences right after saveExtractedResources",
+        remaining?.entry.isNullOrEmpty(),
+      )
+      coVerify(exactly = 0) { defaultRepository.delete(any<ResourceType>(), any(), any()) }
+    }
+
+  @Test
+  fun `handleQuestionnaireSubmission preserves draft when extraction fails before commit`() =
+    runTest(testDispatcher) {
+      viewModel.saveDraftQuestionnaire(
+        registrationResponse(id = "draft-1", givenName = "Asha"),
+      )
+      advanceUntilIdle()
+
+      val questionnaire = registrationQuestionnaire()
+      val config = QuestionnaireConfig(id = "q-reg", saveDraft = true, saveQuestionnaireResponse = true)
+      val submittedResponse = registrationResponse(id = "draft-1", givenName = "Asha")
+
+      mockkObject(ResourceMapper)
+      coEvery {
+        ResourceMapper.extract(
+          questionnaire = questionnaire,
+          questionnaireResponse = submittedResponse,
+          structureMapExtractionContext = any(),
+        )
+      } throws NullPointerException()
+
+      var abandoned = false
+      viewModel.handleQuestionnaireSubmission(
+        questionnaire = questionnaire,
+        currentQuestionnaireResponse = submittedResponse,
+        questionnaireConfig = config,
+        actionParameters = emptyList(),
+        context = context,
+        draftResourceId = "draft-1",
+        onSubmissionAbandoned = { abandoned = true },
+      ) { _, _ -> }
+      advanceUntilIdle()
+
+      assertTrue(abandoned)
+      val remaining =
+        parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))
+      assertEquals(1, remaining?.entry?.size ?: 0)
+    }
+
+  @Test
+  fun `performExtraction handles NullPointerException with null message without crashing`() =
+    runTest(testDispatcher) {
+      val questionnaire = registrationQuestionnaire()
+      val response = registrationResponse(id = "draft-1", givenName = "Asha")
+      mockkObject(ResourceMapper)
+      coEvery {
+        ResourceMapper.extract(
+          questionnaire = questionnaire,
+          questionnaireResponse = response,
+          structureMapExtractionContext = any(),
+        )
+      } throws NullPointerException()
+
+      val result =
+        viewModel.performExtraction(
+          extractByStructureMap = true,
+          questionnaire = questionnaire,
+          questionnaireResponse = response,
+          context = context,
+        )
+      advanceUntilIdle()
+
+      assertTrue(result.entry.isEmpty())
+    }
+
+  @Test
+  fun `reconcileDocumentReferencesForSubmission handles null linkId safely`() =
+    runTest(testDispatcher) {
+      val response =
+        QuestionnaireResponse().apply {
+          addItem(
+            QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+              linkId = "screening-group"
+              addItem(
+                QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+                  linkId = "patient-screening-image-group"
+                  addItem(
+                    QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+                      linkId = null
+                      addAnswer(
+                        QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+                          value =
+                            Attachment().apply {
+                              url = "https://example.org/fhir/DocumentReference/doc-1/\$binary-access-read"
+                            }
+                        },
+                      )
+                    },
+                  )
+                },
+              )
+            },
+          )
+        }
+      coEvery { fhirEngine.get(ResourceType.DocumentReference, "doc-1") } throws
+        ResourceNotFoundException("DocumentReference", "doc-1")
+
+      val result = viewModel.reconcileDocumentReferencesForSubmission(response)
+
+      assertFalse(result.missingReferences.isEmpty())
+      assertEquals("", result.missingReferences.single().linkId)
+    }
+
+  private fun registrationQuestionnaire() =
+    Questionnaire().apply {
+      id = "q-reg"
+      addExtension().apply {
+        url = "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-targetStructureMap"
+        setValue(org.hl7.fhir.r4.model.CanonicalType("StructureMap/test-map"))
+      }
+      addItem(
+        Questionnaire.QuestionnaireItemComponent().apply {
+          linkId = PATIENT_GIVEN_NAME_LINK_ID
+          type = Questionnaire.QuestionnaireItemType.STRING
+          required = true
+        },
+      )
+    }
+
+  private fun registrationResponse(id: String, givenName: String) =
+    QuestionnaireResponse().apply {
+      this.id = id
+      addItem(
+        QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+          linkId = PATIENT_GIVEN_NAME_LINK_ID
+          addAnswer(
+            QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+              value = StringType(givenName)
+            },
+          )
+        },
+      )
+    }
+}

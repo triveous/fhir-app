@@ -106,6 +106,7 @@ import org.smartregister.fhircore.quest.util.AI_RESULT_SUFFIX
 import org.smartregister.fhircore.quest.util.CASE_LEVEL_AI_MODEL_LINK_ID
 import org.smartregister.fhircore.quest.util.CASE_LEVEL_AI_RULE_LINK_ID
 import org.smartregister.fhircore.quest.util.CONFIDENCE_PERCENTAGE_URL
+import org.smartregister.fhircore.quest.util.DraftsUtils
 import org.smartregister.fhircore.quest.util.DraftsUtils.getAllDraftsJsonFromSharedPreferences
 import org.smartregister.fhircore.quest.util.DraftsUtils.parseDraftResponses
 import org.smartregister.fhircore.quest.util.REFER_CASE_URL
@@ -169,6 +170,15 @@ constructor(
     configurationRegistry.retrieveConfiguration(ConfigType.Application)
   }
 
+  fun isApplicationConfigurationLoaded(): Boolean =
+    configurationRegistry.configsJsonMap.containsKey(ConfigType.Application.name)
+
+  var isSuspiciousResult: Boolean = false
+  var aiCaseClassId: String? = null
+  var submissionIdTypes: List<IdType>? = null
+  var submissionQRResult: QuestionnaireResponse? = null
+  var screeningId: String? = null
+
   private val _isDraftSaved = MutableLiveData<Boolean>(false)
 
   val isDraftSaved: LiveData<Boolean>
@@ -211,7 +221,7 @@ constructor(
    */
   fun isSubmissionInFlight(): Boolean = sessionOutcome.get() == SessionOutcome.SUBMITTING
 
-  private fun allowSubmissionRetry() {
+  fun allowSubmissionRetry() {
     sessionOutcome.set(SessionOutcome.NONE)
   }
 
@@ -333,7 +343,8 @@ constructor(
           .forEach { imageGroup ->
             imageGroup.item.forEach { image ->
               // AI-result items carry no attachment; never reconcile them.
-              if (image.linkId.endsWith(AI_RESULT_SUFFIX)) return@forEach
+              if (image.linkId?.endsWith(AI_RESULT_SUFFIX) == true) return@forEach
+              val linkId = image.linkId.orEmpty()
               // Iterate over a copy so a dangling answer can be removed in-loop.
               image.answer.toList().forEach answerLoop@{ answer ->
                 // Screening-image answers always carry an Attachment; guard so a non-attachment
@@ -368,11 +379,11 @@ constructor(
                       Timber.e(
                         "DocumentReference %s referenced by %s is missing locally and was never confirmed on the server; dropping the dangling attachment so the submitted QuestionnaireResponse does not reference a resource the server never received (root cause of the DocumentReference 404).",
                         documentReferenceId,
-                        image.linkId,
+                        linkId,
                       )
                       image.answer.remove(answer)
                       missingReferences.add(
-                        MissingDocumentReference(image.linkId, documentReferenceId),
+                        MissingDocumentReference(linkId, documentReferenceId),
                       )
                     }
                     return@answerLoop
@@ -383,7 +394,7 @@ constructor(
                     throw cancellation
                   } catch (e: Exception) {
                     Timber.e(e, "Error fetching DocumentReference status for ID: $documentReferenceId")
-                    failedFlips.add(MissingDocumentReference(image.linkId, documentReferenceId))
+                    failedFlips.add(MissingDocumentReference(linkId, documentReferenceId))
                     return@answerLoop
                   }
                 if (fetched.description == DocumentReferenceCaseType.DRAFT.name) {
@@ -398,7 +409,7 @@ constructor(
                     // (the metadata sync PUTs it regardless) but has no binary. Silent until now;
                     // the caller turns this into an analytics event.
                     Timber.e(e, "Failed to flip DocumentReference $documentReferenceId to SUBMITTED; its image will not be uploaded")
-                    failedFlips.add(MissingDocumentReference(image.linkId, documentReferenceId))
+                    failedFlips.add(MissingDocumentReference(linkId, documentReferenceId))
                     return@answerLoop
                   }
                   submittedDraftIds.add(documentReferenceId)
@@ -445,6 +456,7 @@ constructor(
     questionnaireConfig: QuestionnaireConfig,
     actionParameters: List<ActionParameter>,
     context: Context,
+    draftResourceId: String? = null,
     /**
      * Invoked when the submission is abandoned with nothing saved and the user is left on the
      * questionnaire. The submit button locks itself when it hands over a response and stays locked
@@ -559,6 +571,11 @@ constructor(
         questionnaireConfig = questionnaireConfig,
         questionnaireResponse = currentQuestionnaireResponse,
         context = context,
+      )
+
+      removeSubmittedDraft(
+        submittedResponseId = currentQuestionnaireResponse.id,
+        draftResourceId = draftResourceId,
       )
 
       updateResourcesLastUpdatedProperty(actionParameters)
@@ -1005,7 +1022,7 @@ constructor(
       .onFailure { exception ->
         Timber.e(exception)
         viewModelScope.launch(dispatcherProvider.main()) {
-          if (exception is NullPointerException && exception.message!!.contains("StructureMap")) {
+          if (exception is NullPointerException && exception.message?.contains("StructureMap") == true) {
             context.showToast(
               context.getString(R.string.structure_map_missing_message),
               Toast.LENGTH_LONG,
@@ -1210,8 +1227,10 @@ constructor(
           val ref = Reference().apply { reference =  "Practitioner/${getUserName()}"}
           // set author
           questionnaireResponse.author = ref
-          questionnaireResponse.id = questionnaireResponse.id ?: UUID.randomUUID().toString()
+          questionnaireResponse.id =
+            questionnaireResponse.id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
           questionnaireResponse.meta.lastUpdated = Date()
+          val targetLogicalId = questionnaireResponse.id.extractLogicalIdUuid()
 
           val userName = getUserName()
           val responses = fhirEngine.search<QuestionnaireResponse> {
@@ -1223,41 +1242,71 @@ constructor(
           }
             .sortedByDescending { it.meta.lastUpdated }
 
-          if (responses.find { it.id == questionnaireResponse.id } != null){
+          if (responses.find { it.id?.extractLogicalIdUuid() == targetLogicalId } != null){
             defaultRepository.addOrUpdate(addMandatoryTags = true, resource = questionnaireResponse)
             return true
           }
-          val draftResponsesJson = getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper)
-          var draftResBundle = parseDraftResponses(parser, draftResponsesJson)
-
-          val entryIndex = draftResBundle?.entry?.indexOfFirst {
-            it.resource.id == (questionnaireResponse.id ?: -1)
-          }
-
-          val entity = Bundle.BundleEntryComponent().apply { resource = questionnaireResponse }
-
-          if (entryIndex != null && entryIndex != -1) {
-            draftResBundle?.entry?.set(entryIndex, entity)
-          } else {
-            if (draftResBundle == null || draftResBundle.entry?.isEmpty() == true){
-              draftResBundle = Bundle().apply {
-                addEntry(entity)
-              }
-            }else{
-              draftResBundle.addEntry(entity)
-            }
-          }
-
-          // Save the updated bundle
-          draftResBundle?.let {
-            val bundleJson = parser.encodeResourceToString(draftResBundle)
-            sharedPreferencesHelper.write<String>(SharedPreferenceKey.DRAFTS.name, bundleJson)
-          }
+          DraftsUtils.upsertDraft(
+            sharedPreferencesHelper = sharedPreferencesHelper,
+            parser = parser,
+            questionnaireResponse = questionnaireResponse,
+          )
           true
         }catch (exception: Exception){
           Timber.e(exception, "An error occurred while saveDraftQuestionnaire")
           false
         }
+  }
+
+  /**
+   * Removes the draft that [submittedResponseId] / [draftResourceId] came from right after
+   * [saveExtractedResources] commits, so a crash or process kill before returning to the register
+   * can never leave a stale draft behind — while a crash *before* commit preserves the draft.
+   */
+  internal suspend fun removeSubmittedDraft(
+    submittedResponseId: String?,
+    draftResourceId: String?,
+  ) {
+    val idsToRemove =
+      listOfNotNull(submittedResponseId, draftResourceId)
+        .map { it.extractLogicalIdUuid() }
+        .filter { it.isNotBlank() }
+        .distinct()
+    if (idsToRemove.isEmpty()) return
+
+    withContext(dispatcherProvider.io()) {
+      try {
+        DraftsUtils.removeDrafts(
+          sharedPreferencesHelper = sharedPreferencesHelper,
+          parser = parser,
+          resourceIds = idsToRemove,
+        )
+      } catch (exception: Exception) {
+        Timber.e(exception, "Failed to remove submitted draft $idsToRemove from SharedPreferences")
+      }
+
+      idsToRemove.forEach { logicalId ->
+        try {
+          val stored =
+            try {
+              fhirEngine.get(ResourceType.QuestionnaireResponse, logicalId) as? QuestionnaireResponse
+            } catch (_: ResourceNotFoundException) {
+              null
+            }
+          if (stored != null && stored.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
+            defaultRepository.delete(
+              resourceType = ResourceType.QuestionnaireResponse,
+              resourceId = logicalId,
+              softDelete = false,
+            )
+          }
+        } catch (cancellation: CancellationException) {
+          throw cancellation
+        } catch (exception: Exception) {
+          Timber.e(exception, "Failed to delete INPROGRESS draft $logicalId from engine")
+        }
+      }
+    }
   }
 
   /**

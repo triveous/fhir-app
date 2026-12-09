@@ -66,7 +66,11 @@ import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowIntent
 import org.robolectric.shadows.ShadowToast
+import org.smartregister.fhircore.quest.ui.appsetting.AppSettingActivity
+import org.smartregister.fhircore.quest.ui.register.patients.GenericActivity
+import org.smartregister.fhircore.quest.ui.register.patients.GenericActivityArg
 import org.smartregister.fhircore.engine.configuration.ConfigurationRegistry
 import org.smartregister.fhircore.engine.configuration.QuestionnaireConfig
 import org.smartregister.fhircore.engine.configuration.app.LocationLogOptions
@@ -171,6 +175,41 @@ class QuestionnaireActivityTest : RobolectricTest() {
       "QuestionnaireConfig is required but missing.",
       ShadowToast.getTextOfLatestToast(),
     )
+  }
+
+  @Test
+  fun testQuestionnaireActivityRedirectsToAppSettingWhenConfigNotLoaded() {
+    configurationRegistry.configsJsonMap.clear()
+    val intent =
+      Intent(context, QuestionnaireActivity::class.java)
+        .putExtras(QuestionnaireActivity.intentBundle(questionnaireConfig, emptyList()))
+    val controller = Robolectric.buildActivity(QuestionnaireActivity::class.java, intent)
+    val activity = controller.create().get()
+
+    val nextIntent = shadowOf(activity).nextStartedActivity
+    Assert.assertNotNull(nextIntent)
+    val shadowIntent: ShadowIntent = shadowOf(nextIntent)
+    Assert.assertEquals(AppSettingActivity::class.java, shadowIntent.intentClass)
+    Assert.assertTrue(activity.isFinishing)
+    controller.destroy()
+  }
+
+  @OptIn(androidx.compose.material.ExperimentalMaterialApi::class)
+  @Test
+  fun testGenericActivityRedirectsToAppSettingWhenConfigNotLoaded() {
+    configurationRegistry.configsJsonMap.clear()
+    val intent =
+      Intent(context, GenericActivity::class.java)
+        .putExtra(GenericActivityArg.ARG_FROM, GenericActivityArg.FROM_DRAFTS)
+    val controller = Robolectric.buildActivity(GenericActivity::class.java, intent)
+    val activity = controller.create().get()
+
+    val nextIntent = shadowOf(activity).nextStartedActivity
+    Assert.assertNotNull(nextIntent)
+    val shadowIntent: ShadowIntent = shadowOf(nextIntent)
+    Assert.assertEquals(AppSettingActivity::class.java, shadowIntent.intentClass)
+    Assert.assertTrue(activity.isFinishing)
+    controller.destroy()
   }
 
   @Test

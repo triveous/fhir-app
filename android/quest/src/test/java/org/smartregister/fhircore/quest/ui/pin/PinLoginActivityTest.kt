@@ -111,4 +111,18 @@ class PinLoginActivityTest : RobolectricTest() {
 
     unmockkObject(P2PLibrary)
   }
+
+  @Test
+  fun testRedirectsToAppSettingWhenConfigNotLoadedAfterProcessDeath() {
+    configurationRegistry.configsJsonMap.clear()
+    val recreatedController = Robolectric.buildActivity(PinLoginActivity::class.java)
+    val recreatedActivity = recreatedController.create().get()
+
+    val resultIntent = Shadows.shadowOf(recreatedActivity).nextStartedActivity
+    Assert.assertNotNull(resultIntent)
+    val shadowIntent: ShadowIntent = Shadows.shadowOf(resultIntent)
+    Assert.assertEquals(AppSettingActivity::class.java, shadowIntent.intentClass)
+    Assert.assertTrue(recreatedActivity.isFinishing)
+    recreatedController.destroy()
+  }
 }

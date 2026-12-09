@@ -38,8 +38,14 @@ import com.google.android.fhir.datacapture.QuestionnaireFragment
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationServices
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.hl7.fhir.r4.model.BooleanType
+import org.json.JSONObject
+import org.smartregister.fhircore.engine.util.extension.extractLogicalIdUuid
+import org.smartregister.fhircore.engine.util.extension.launchActivityWithNoBackStackHistory
+import org.smartregister.fhircore.quest.ui.appsetting.AppSettingActivity
+import org.smartregister.fhircore.quest.ui.register.patients.RegisterViewModel
 import org.hl7.fhir.r4.model.IdType
 import org.hl7.fhir.r4.model.Questionnaire
 import org.hl7.fhir.r4.model.QuestionnaireResponse
@@ -104,54 +110,60 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
   private lateinit var activityResultLauncher: ActivityResultLauncher<Intent>
   private var questionnaireResponse: String? = null
   private var currentQR: QuestionnaireResponse? = null
-  private var isSuspiciousResult: Boolean = false
-  /** The case's AI class id (e.g. `low-risk-suspicious`), for analytics after the result screen. */
-  private var aiCaseClassId: String? = null
   private var suspiciousImagesList: List<String> = emptyList()
-  private var submissionIdTypes: List<IdType>? = null
-  private var submissionQRResult: QuestionnaireResponse? = null
-  private var screeningId: String? = null
+  private var openedDraftLogicalId: String? = null
 
   private val aiResultLauncher =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+      val qrResult = viewModel.submissionQRResult
+      val idTypes = viewModel.submissionIdTypes
+      val isSuspicious = viewModel.isSuspiciousResult
+      val aiClassId = viewModel.aiCaseClassId
+      val activeScreeningId = viewModel.screeningId
       if (result.resultCode == Activity.RESULT_OK) {
         val referCase = result.data?.getBooleanExtra("refer_case", false) ?: false
-        val aiVerdict = if (isSuspiciousResult) "suspicious" else "non_suspicious"
+        val aiVerdict = if (isSuspicious) "suspicious" else "non_suspicious"
         PostHogAnalytics.capture(
           PostHogAnalytics.Events.QUESTIONNAIRE_SUBMITTED,
           questionnaireAnalyticsProps(
             PostHogAnalytics.Props.REFER_CASE to referCase,
             PostHogAnalytics.Props.AI_VERDICT to aiVerdict,
-            PostHogAnalytics.Props.AI_OVERRIDDEN to (referCase && !isSuspiciousResult),
-            PostHogAnalytics.Props.AI_CLASS to aiCaseClassId,
+            PostHogAnalytics.Props.AI_OVERRIDDEN to (referCase && !isSuspicious),
+            PostHogAnalytics.Props.AI_CLASS to aiClassId,
           ),
         )
         ScreeningTimer.end(
-          screeningId,
+          activeScreeningId,
           outcome = if (referCase) "refer_case" else "submitted",
           extraProps =
             screeningCompletionProps(
-              PostHogAnalytics.Props.IS_SUSPICIOUS to isSuspiciousResult,
+              PostHogAnalytics.Props.IS_SUSPICIOUS to isSuspicious,
             ),
         )
 
         if (referCase) {
-          submissionQRResult?.let { qr ->
-            qr.addExtension(REFER_CASE_URL, BooleanType(true))
-            viewModel.updateReferCase(qr.logicalId)
-          }
+          val referId = qrResult?.logicalId ?: result.data?.getStringExtra("questionnaireResponseId")
+          qrResult?.addExtension(REFER_CASE_URL, BooleanType(true))
+          referId?.takeIf { it.isNotBlank() }?.let { viewModel.updateReferCase(it) }
         }
 
         setResult(
           Activity.RESULT_OK,
           Intent().apply {
-            putExtra(QUESTIONNAIRE_RESPONSE, submissionQRResult as Serializable)
-            putExtra(QUESTIONNAIRE_SUBMISSION_EXTRACTED_RESOURCE_IDS, submissionIdTypes as Serializable)
-            putExtra(QUESTIONNAIRE_CONFIG, questionnaireConfig as Parcelable)
+            if (qrResult != null) {
+              putExtra(QUESTIONNAIRE_RESPONSE, qrResult as Serializable)
+            }
+            putExtra(
+              QUESTIONNAIRE_SUBMISSION_EXTRACTED_RESOURCE_IDS,
+              (idTypes ?: emptyList()) as Serializable,
+            )
+            if (::questionnaireConfig.isInitialized) {
+              putExtra(QUESTIONNAIRE_CONFIG, questionnaireConfig as Parcelable)
+            }
           },
         )
         finish()
-      } else if (submissionQRResult != null) {
+      } else if (qrResult != null || viewModel.isSubmissionInFlight()) {
         // The case was already saved before AIResultActivity was launched, so dismissing that
         // screen (e.g. system back) cannot undo the submission. Close this activity with the
         // saved result; returning to the stale form would let the user submit the same case
@@ -161,25 +173,32 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
           questionnaireAnalyticsProps(
             PostHogAnalytics.Props.REFER_CASE to false,
             PostHogAnalytics.Props.AI_VERDICT to
-              (if (isSuspiciousResult) "suspicious" else "non_suspicious"),
+              (if (isSuspicious) "suspicious" else "non_suspicious"),
             PostHogAnalytics.Props.AI_OVERRIDDEN to false,
-            PostHogAnalytics.Props.AI_CLASS to aiCaseClassId,
+            PostHogAnalytics.Props.AI_CLASS to aiClassId,
           ),
         )
         ScreeningTimer.end(
-          screeningId,
+          activeScreeningId,
           outcome = "submitted",
           extraProps =
             screeningCompletionProps(
-              PostHogAnalytics.Props.IS_SUSPICIOUS to isSuspiciousResult,
+              PostHogAnalytics.Props.IS_SUSPICIOUS to isSuspicious,
             ),
         )
         setResult(
           Activity.RESULT_OK,
           Intent().apply {
-            putExtra(QUESTIONNAIRE_RESPONSE, submissionQRResult as Serializable)
-            putExtra(QUESTIONNAIRE_SUBMISSION_EXTRACTED_RESOURCE_IDS, submissionIdTypes as Serializable)
-            putExtra(QUESTIONNAIRE_CONFIG, questionnaireConfig as Parcelable)
+            if (qrResult != null) {
+              putExtra(QUESTIONNAIRE_RESPONSE, qrResult as Serializable)
+            }
+            putExtra(
+              QUESTIONNAIRE_SUBMISSION_EXTRACTED_RESOURCE_IDS,
+              (idTypes ?: emptyList()) as Serializable,
+            )
+            if (::questionnaireConfig.isInitialized) {
+              putExtra(QUESTIONNAIRE_CONFIG, questionnaireConfig as Parcelable)
+            }
           },
         )
         finish()
@@ -188,6 +207,12 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+
+    if (!viewModel.isApplicationConfigurationLoaded()) {
+      Timber.w("Application configuration not loaded (process recreated); restarting bootstrap")
+      launchActivityWithNoBackStackHistory<AppSettingActivity>()
+      return
+    }
 
     setTheme(org.smartregister.fhircore.engine.R.style.AppTheme_Questionnaire)
     viewBinding = QuestionnaireActivityBinding.inflate(layoutInflater)
@@ -200,6 +225,9 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
       parcelable<QuestionnaireConfig>(QUESTIONNAIRE_CONFIG)?.also { questionnaireConfig = it }
       actionParameters = parcelableArrayList(QUESTIONNAIRE_ACTION_PARAMETERS) ?: arrayListOf()
       questionnaireResponse = getStringExtra(QUESTIONNAIRE_RESPONSE_PREFILL)
+      openedDraftLogicalId =
+        getStringExtra(DRAFT_RESOURCE_ID)?.takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
+          ?: extractResponseLogicalId(questionnaireResponse)
     }
 
     if (!::questionnaireConfig.isInitialized) {
@@ -208,8 +236,8 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
       return
     }
 
-    if (isFreshRegistrationQuestionnaire()) {
-      screeningId = ScreeningTimer.start(DeviceMetrics.batteryPct(this))
+    if (viewModel.screeningId == null && isFreshRegistrationQuestionnaire()) {
+      viewModel.screeningId = ScreeningTimer.start(DeviceMetrics.batteryPct(this))
     }
 
     // Set up the toolbar before anything that can suspend or bail out, so the screen never shows the
@@ -231,6 +259,14 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
             else -> null
           }
         }
+    }
+
+    if (viewModel.isSubmissionInFlight()) {
+      Timber.i(
+        "QuestionnaireActivity recreated while submission is already in flight/completed; " +
+          "skipping questionnaire rebuild",
+      )
+      return
     }
 
     // Always (re)build the form, never only on first creation. Turning on battery saver flips the
@@ -419,7 +455,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
           }
 
           registerFragmentResultListener()
-          ScreeningTimer.markStep(screeningId, "questionnaire_loaded")
+          ScreeningTimer.markStep(viewModel.screeningId, "questionnaire_loaded")
         } catch (nullPointerException: NullPointerException) {
           Timber.e(nullPointerException, "Failed to render questionnaire ${questionnaireConfig.id}")
           showToast(getString(R.string.questionnaire_not_found), Toast.LENGTH_LONG)
@@ -601,8 +637,12 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
         // Close questionnaire if opened in read only mode or if experimental
         if (questionnaireConfig.isReadOnly() || questionnaire?.experimental == true) {
           finish()
+          return@launch
         }
         if (questionnaireResponse != null && questionnaire != null) {
+          if (openedDraftLogicalId != null && questionnaireResponse.id.isNullOrBlank()) {
+            questionnaireResponse.id = openedDraftLogicalId
+          }
           // Single submission per questionnaire session: a double-tap on submit delivers this
           // fragment result twice and each pass would extract + save a brand new Patient,
           // producing the duplicate case registrations seen in production.
@@ -613,183 +653,195 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
             )
             return@launch
           }
-          viewModel.run {
-            if (currentLocation != null) {
-              questionnaireResponse.contained.add(
-                ResourceUtils.createFhirLocationFromGpsLocation(gpsLocation = currentLocation!!),
-              )
-            }
-            val ref = Reference().apply { reference = "Practitioner/${viewModel.getUserName()}" }
-            // set author
-            questionnaireResponse.author = ref
+          try {
+            viewModel.run {
+              currentLocation?.let { gpsLocation ->
+                runCatching { ResourceUtils.createFhirLocationFromGpsLocation(gpsLocation = gpsLocation) }
+                  .onSuccess { questionnaireResponse.contained.add(it) }
+                  .onFailure { Timber.w(it, "Skipping invalid GPS location during submission") }
+              }
+              val ref = Reference().apply { reference = "Practitioner/${viewModel.getUserName()}" }
+              // set author
+              questionnaireResponse.author = ref
 
-            // Reconcile the screening-image DocumentReferences against the local engine (flip
-            // DRAFT -> SUBMITTED, drop any answer whose DocumentReference is missing locally). The
-            // logic lives in the ViewModel so it is unit tested; the Activity only turns the missing
-            // -reference result into analytics.
-            val docReferenceReconciliation =
-              viewModel.reconcileDocumentReferencesForSubmission(questionnaireResponse)
-            docReferenceReconciliation.missingReferences.forEach { missing ->
-              PostHogAnalytics.captureError(
-                "QuestionnaireActivity",
-                "DocumentReference missing at submit",
-                mapOf(
-                  PostHogAnalytics.Props.DOCUMENT_ID to missing.documentReferenceId,
-                  "link_id" to missing.linkId,
-                  PostHogAnalytics.Props.QUESTIONNAIRE_ID to questionnaireConfig.id,
-                  PostHogAnalytics.Props.SCREENING_ID to screeningId,
-                ),
-              )
-            }
-            // The document could not be flipped to SUBMITTED, so the sync worker will never see it
-            // and its image will never leave the device — silent until now.
-            docReferenceReconciliation.failedFlips.forEach { failed ->
-              PostHogAnalytics.captureError(
-                "QuestionnaireActivity",
-                "DocumentReference flip to SUBMITTED failed; image will not upload",
-                mapOf(
-                  PostHogAnalytics.Props.DOCUMENT_ID to failed.documentReferenceId,
-                  "link_id" to failed.linkId,
-                  PostHogAnalytics.Props.QUESTIONNAIRE_ID to questionnaireConfig.id,
-                  PostHogAnalytics.Props.SCREENING_ID to screeningId,
-                ),
-              )
-            }
-            // Not an error: the image was uploaded and the local row purged, so the reference the
-            // response carries still resolves. Tracked separately so it never gets confused with
-            // the dangling-reference case above.
-            docReferenceReconciliation.uploadedButPurgedIds.forEach { documentId ->
-              PostHogAnalytics.capture(
-                AnalyticsLogger.Events.DOCUMENT_REFERENCE_RESOLVED_FROM_LEDGER,
-                mapOf(
-                  PostHogAnalytics.Props.DOCUMENT_ID to documentId,
-                  PostHogAnalytics.Props.QUESTIONNAIRE_ID to questionnaireConfig.id,
-                  PostHogAnalytics.Props.SCREENING_ID to screeningId,
-                ),
-              )
-            }
+              // Reconcile the screening-image DocumentReferences against the local engine (flip
+              // DRAFT -> SUBMITTED, drop any answer whose DocumentReference is missing locally). The
+              // logic lives in the ViewModel so it is unit tested; the Activity only turns the missing
+              // -reference result into analytics.
+              val docReferenceReconciliation =
+                viewModel.reconcileDocumentReferencesForSubmission(questionnaireResponse)
+              docReferenceReconciliation.missingReferences.forEach { missing ->
+                PostHogAnalytics.captureError(
+                  "QuestionnaireActivity",
+                  "DocumentReference missing at submit",
+                  mapOf(
+                    PostHogAnalytics.Props.DOCUMENT_ID to missing.documentReferenceId,
+                    "link_id" to missing.linkId,
+                    PostHogAnalytics.Props.QUESTIONNAIRE_ID to questionnaireConfig.id,
+                    PostHogAnalytics.Props.SCREENING_ID to viewModel.screeningId,
+                  ),
+                )
+              }
+              // The document could not be flipped to SUBMITTED, so the sync worker will never see it
+              // and its image will never leave the device — silent until now.
+              docReferenceReconciliation.failedFlips.forEach { failed ->
+                PostHogAnalytics.captureError(
+                  "QuestionnaireActivity",
+                  "DocumentReference flip to SUBMITTED failed; image will not upload",
+                  mapOf(
+                    PostHogAnalytics.Props.DOCUMENT_ID to failed.documentReferenceId,
+                    "link_id" to failed.linkId,
+                    PostHogAnalytics.Props.QUESTIONNAIRE_ID to questionnaireConfig.id,
+                    PostHogAnalytics.Props.SCREENING_ID to viewModel.screeningId,
+                  ),
+                )
+              }
+              // Not an error: the image was uploaded and the local row purged, so the reference the
+              // response carries still resolves. Tracked separately so it never gets confused with
+              // the dangling-reference case above.
+              docReferenceReconciliation.uploadedButPurgedIds.forEach { documentId ->
+                PostHogAnalytics.capture(
+                  AnalyticsLogger.Events.DOCUMENT_REFERENCE_RESOLVED_FROM_LEDGER,
+                  mapOf(
+                    PostHogAnalytics.Props.DOCUMENT_ID to documentId,
+                    PostHogAnalytics.Props.QUESTIONNAIRE_ID to questionnaireConfig.id,
+                    PostHogAnalytics.Props.SCREENING_ID to viewModel.screeningId,
+                  ),
+                )
+              }
 
-            val aiEnabled = featureFlagUtil.isAiInferenceEnabled()
+              val aiEnabled = featureFlagUtil.isAiInferenceEnabled()
 
-            if (aiEnabled) {
-              // The model + rule this screening ran with (locked when its first photo was taken).
-              val aiSelection = aiModelSelector.forScreening(screeningId)
-              val activeModel = (aiSelection as? AiModelSelection.Ready)?.active
-              val aiSummary =
-                if (activeModel != null) {
-                  viewModel.summarizeAiInference(questionnaireResponse, questionnaire, activeModel)
-                } else {
-                  viewModel.summarizeAiInference(questionnaireResponse, questionnaire)
-                }
-              val isSuspicious = aiSummary.isSuspicious
-              val suspiciousImages = aiSummary.suspiciousImages
-
-              // Same field as always: 2-class sites keep `suspicious` / `non-suspicious`, 3-class
-              // sites write the case's class id (e.g. `low-risk-suspicious`).
-              val aiResultValue = aiSummary.caseClass.caseValue
-              val aiResultItem = QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
-                linkId = CASE_LEVEL_AI_RESULT_LINK_ID
-                addAnswer(
-                  QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
-                    value = StringType(aiResultValue)
+              if (aiEnabled) {
+                // The model + rule this screening ran with (locked when its first photo was taken).
+                val aiSelection = aiModelSelector.forScreening(viewModel.screeningId)
+                val activeModel = (aiSelection as? AiModelSelection.Ready)?.active
+                val aiSummary =
+                  if (activeModel != null) {
+                    viewModel.summarizeAiInference(questionnaireResponse, questionnaire, activeModel)
+                  } else {
+                    viewModel.summarizeAiInference(questionnaireResponse, questionnaire)
                   }
-                )
-              }
-              questionnaireResponse.addItem(aiResultItem)
+                val isSuspicious = aiSummary.isSuspicious
+                val suspiciousImages = aiSummary.suspiciousImages
 
-              activeModel?.let { questionnaireResponse.recordAiModelAndRule(it) }
-
-              val aiInferenceProps =
-                questionnaireAnalyticsProps(
-                    PostHogAnalytics.Props.IS_SUSPICIOUS to isSuspicious,
-                    PostHogAnalytics.Props.IMAGE_COUNT to aiSummary.imageCount,
-                    PostHogAnalytics.Props.SUSPICIOUS_IMAGE_COUNT to aiSummary.suspiciousImageCount,
-                    PostHogAnalytics.Props.NON_SUSPICIOUS_IMAGE_COUNT to aiSummary.nonSuspiciousImageCount,
-                    PostHogAnalytics.Props.LOW_CONFIDENCE_IMAGE_COUNT to aiSummary.lowConfidenceImageCount,
-                    PostHogAnalytics.Props.MEAN_CONFIDENCE to aiSummary.meanConfidence,
-                    PostHogAnalytics.Props.AI_CLASS to aiSummary.caseClass.id,
-                    PostHogAnalytics.Props.MODEL_ID to aiSummary.modelId,
-                    PostHogAnalytics.Props.RULE_ID to activeModel?.rule?.id,
-                    PostHogAnalytics.Props.RULE_VERSION to activeModel?.rule?.version,
-                    PostHogAnalytics.Props.RULE_SOURCE to activeModel?.ruleSource?.telemetryName,
-                    PostHogAnalytics.Props.CLASS_IMAGE_COUNTS to aiSummary.classImageCounts,
+                // Same field as always: 2-class sites keep `suspicious` / `non-suspicious`, 3-class
+                // sites write the case's class id (e.g. `low-risk-suspicious`).
+                val aiResultValue = aiSummary.caseClass.caseValue
+                val aiResultItem = QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+                  linkId = CASE_LEVEL_AI_RESULT_LINK_ID
+                  addAnswer(
+                    QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+                      value = StringType(aiResultValue)
+                    }
                   )
-                  .toMutableMap()
-                  .apply { putAll(DeviceMetrics.snapshot(this@QuestionnaireActivity)) }
-              PostHogAnalytics.capture(
-                PostHogAnalytics.Events.AI_INFERENCE_COMPLETED,
-                aiInferenceProps,
-              )
-              Timber.d("=== About to launch AIResultActivity ===")
-              currentQR = questionnaireResponse
-              isSuspiciousResult = isSuspicious
-              aiCaseClassId = aiSummary.caseClass.id
-              suspiciousImagesList = suspiciousImages
+                }
+                questionnaireResponse.addItem(aiResultItem)
 
-              ScreeningTimer.markStep(screeningId, "submission_started")
-              viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(true))
-              viewModel.handleQuestionnaireSubmission(
-                questionnaire = questionnaire!!,
-                currentQuestionnaireResponse = questionnaireResponse,
-                questionnaireConfig = questionnaireConfig,
-                actionParameters = actionParameters,
-                context = this@QuestionnaireActivity,
-                onSubmissionAbandoned = ::releaseQuestionnaireSubmissionLock,
-                onIncompleteSubmission = ::reportIncompleteSubmission,
-              ) { idTypes, qrResult ->
-                viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(false))
-                submissionIdTypes = idTypes
-                submissionQRResult = qrResult
-                ScreeningTimer.markStep(screeningId, "submission_completed")
+                activeModel?.let { questionnaireResponse.recordAiModelAndRule(it) }
 
-                val intent = Intent(this@QuestionnaireActivity, AIResultActivity::class.java)
-                intent.putExtra("isSuspicious", isSuspicious)
-                intent.putExtra(AIResultActivity.EXTRA_AI_CLASS_ID, aiSummary.caseClass.id)
-                intent.putExtra(AIResultActivity.EXTRA_AI_MODEL_ID, aiSummary.modelId)
-                intent.putStringArrayListExtra("suspiciousImages", ArrayList(suspiciousImages))
-                intent.putExtra("questionnaireResponseId", qrResult.logicalId)
-                intent.putExtra(PostHogAnalytics.Props.SCREENING_ID, screeningId)
-                aiResultLauncher.launch(intent)
-              }
-            } else {
-              // AI inference disabled — skip AI result screen and submit directly
-              Timber.d("=== AI inference disabled, submitting directly ===")
-              PostHogAnalytics.capture(
-                PostHogAnalytics.Events.QUESTIONNAIRE_SUBMITTED,
-                questionnaireAnalyticsProps(
-                  PostHogAnalytics.Props.AI_VERDICT to "disabled",
-                  PostHogAnalytics.Props.AI_OVERRIDDEN to false,
-                ),
-              )
-              ScreeningTimer.markStep(screeningId, "submission_started")
-              viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(true))
-              viewModel.handleQuestionnaireSubmission(
-                questionnaire = questionnaire!!,
-                currentQuestionnaireResponse = questionnaireResponse,
-                questionnaireConfig = questionnaireConfig,
-                actionParameters = actionParameters,
-                context = this@QuestionnaireActivity,
-                onSubmissionAbandoned = ::releaseQuestionnaireSubmissionLock,
-                onIncompleteSubmission = ::reportIncompleteSubmission,
-              ) { idTypes, qrResult ->
-                viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(false))
-                ScreeningTimer.markStep(screeningId, "submission_completed")
-                ScreeningTimer.end(
-                  screeningId,
-                  outcome = "submitted",
-                  extraProps = screeningCompletionProps(),
+                val aiInferenceProps =
+                  questionnaireAnalyticsProps(
+                      PostHogAnalytics.Props.IS_SUSPICIOUS to isSuspicious,
+                      PostHogAnalytics.Props.IMAGE_COUNT to aiSummary.imageCount,
+                      PostHogAnalytics.Props.SUSPICIOUS_IMAGE_COUNT to aiSummary.suspiciousImageCount,
+                      PostHogAnalytics.Props.NON_SUSPICIOUS_IMAGE_COUNT to aiSummary.nonSuspiciousImageCount,
+                      PostHogAnalytics.Props.LOW_CONFIDENCE_IMAGE_COUNT to aiSummary.lowConfidenceImageCount,
+                      PostHogAnalytics.Props.MEAN_CONFIDENCE to aiSummary.meanConfidence,
+                      PostHogAnalytics.Props.AI_CLASS to aiSummary.caseClass.id,
+                      PostHogAnalytics.Props.MODEL_ID to aiSummary.modelId,
+                      PostHogAnalytics.Props.RULE_ID to activeModel?.rule?.id,
+                      PostHogAnalytics.Props.RULE_VERSION to activeModel?.rule?.version,
+                      PostHogAnalytics.Props.RULE_SOURCE to activeModel?.ruleSource?.telemetryName,
+                      PostHogAnalytics.Props.CLASS_IMAGE_COUNTS to aiSummary.classImageCounts,
+                    )
+                    .toMutableMap()
+                    .apply { putAll(DeviceMetrics.snapshot(this@QuestionnaireActivity)) }
+                PostHogAnalytics.capture(
+                  PostHogAnalytics.Events.AI_INFERENCE_COMPLETED,
+                  aiInferenceProps,
                 )
-                setResult(
-                  Activity.RESULT_OK,
-                  Intent().apply {
-                    putExtra(QUESTIONNAIRE_RESPONSE, qrResult as Serializable)
-                    putExtra(QUESTIONNAIRE_SUBMISSION_EXTRACTED_RESOURCE_IDS, idTypes as Serializable)
-                    putExtra(QUESTIONNAIRE_CONFIG, questionnaireConfig as Parcelable)
-                  },
+                Timber.d("=== About to launch AIResultActivity ===")
+                currentQR = questionnaireResponse
+                viewModel.isSuspiciousResult = isSuspicious
+                viewModel.aiCaseClassId = aiSummary.caseClass.id
+                suspiciousImagesList = suspiciousImages
+
+                ScreeningTimer.markStep(viewModel.screeningId, "submission_started")
+                viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(true))
+                viewModel.handleQuestionnaireSubmission(
+                  questionnaire = questionnaire!!,
+                  currentQuestionnaireResponse = questionnaireResponse,
+                  questionnaireConfig = questionnaireConfig,
+                  actionParameters = actionParameters,
+                  context = this@QuestionnaireActivity,
+                  draftResourceId = openedDraftLogicalId,
+                  onSubmissionAbandoned = ::releaseQuestionnaireSubmissionLock,
+                  onIncompleteSubmission = ::reportIncompleteSubmission,
+                ) { idTypes, qrResult ->
+                  viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(false))
+                  viewModel.submissionIdTypes = idTypes
+                  viewModel.submissionQRResult = qrResult
+                  ScreeningTimer.markStep(viewModel.screeningId, "submission_completed")
+
+                  val intent = Intent(this@QuestionnaireActivity, AIResultActivity::class.java)
+                  intent.putExtra("isSuspicious", isSuspicious)
+                  intent.putExtra(AIResultActivity.EXTRA_AI_CLASS_ID, aiSummary.caseClass.id)
+                  intent.putExtra(AIResultActivity.EXTRA_AI_MODEL_ID, aiSummary.modelId)
+                  intent.putStringArrayListExtra("suspiciousImages", ArrayList(suspiciousImages))
+                  intent.putExtra("questionnaireResponseId", qrResult.logicalId)
+                  intent.putExtra(PostHogAnalytics.Props.SCREENING_ID, viewModel.screeningId)
+                  aiResultLauncher.launch(intent)
+                }
+              } else {
+                // AI inference disabled — skip AI result screen and submit directly
+                Timber.d("=== AI inference disabled, submitting directly ===")
+                PostHogAnalytics.capture(
+                  PostHogAnalytics.Events.QUESTIONNAIRE_SUBMITTED,
+                  questionnaireAnalyticsProps(
+                    PostHogAnalytics.Props.AI_VERDICT to "disabled",
+                    PostHogAnalytics.Props.AI_OVERRIDDEN to false,
+                  ),
                 )
-                finish()
+                ScreeningTimer.markStep(viewModel.screeningId, "submission_started")
+                viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(true))
+                viewModel.handleQuestionnaireSubmission(
+                  questionnaire = questionnaire!!,
+                  currentQuestionnaireResponse = questionnaireResponse,
+                  questionnaireConfig = questionnaireConfig,
+                  actionParameters = actionParameters,
+                  context = this@QuestionnaireActivity,
+                  draftResourceId = openedDraftLogicalId,
+                  onSubmissionAbandoned = ::releaseQuestionnaireSubmissionLock,
+                  onIncompleteSubmission = ::reportIncompleteSubmission,
+                ) { idTypes, qrResult ->
+                  viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(false))
+                  ScreeningTimer.markStep(viewModel.screeningId, "submission_completed")
+                  ScreeningTimer.end(
+                    viewModel.screeningId,
+                    outcome = "submitted",
+                    extraProps = screeningCompletionProps(),
+                  )
+                  setResult(
+                    Activity.RESULT_OK,
+                    Intent().apply {
+                      putExtra(QUESTIONNAIRE_RESPONSE, qrResult as Serializable)
+                      putExtra(QUESTIONNAIRE_SUBMISSION_EXTRACTED_RESOURCE_IDS, idTypes as Serializable)
+                      putExtra(QUESTIONNAIRE_CONFIG, questionnaireConfig as Parcelable)
+                    },
+                  )
+                  finish()
+                }
               }
             }
+          } catch (cancellation: CancellationException) {
+            throw cancellation
+          } catch (exception: Exception) {
+            Timber.e(exception, "Failed to prepare questionnaire ${questionnaireConfig.id} for submission")
+            viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(false))
+            viewModel.allowSubmissionRetry()
+            releaseQuestionnaireSubmissionLock()
+            showToast(getString(R.string.questionnaire_submission_failed), Toast.LENGTH_LONG)
           }
         }
       }
@@ -851,9 +903,13 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
           // Nothing to save — but the dialog is already up, so it has to come down explicitly or
           // the user is stranded on a spinner.
           Timber.w("No questionnaire response to save as draft for ${questionnaireConfig.id}")
+          RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
           dialogue.dismiss()
           finish()
           return@launch
+        }
+        if (openedDraftLogicalId != null && questionnaireResponse.id.isNullOrBlank()) {
+          questionnaireResponse.id = openedDraftLogicalId
         }
         viewModel.saveDraftQuestionnaire(questionnaireResponse) { draftSaved ->
           // An untouched form is abandoned, not drafted — reporting it as a saved draft would
@@ -864,8 +920,9 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
               questionnaireAnalyticsProps(),
             )
           }
+          RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
           ScreeningTimer.end(
-            screeningId,
+            viewModel.screeningId,
             outcome = if (draftSaved) "draft_saved" else "abandoned",
             extraProps = screeningCompletionProps(),
           )
@@ -880,8 +937,9 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
           org.smartregister.fhircore.engine.R.string.questionnaire_alert_back_pressed_message,
         title = org.smartregister.fhircore.engine.R.string.questionnaire_alert_back_pressed_title,
         confirmButtonListener = {
+          RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
           ScreeningTimer.end(
-            screeningId,
+            viewModel.screeningId,
             outcome = "abandoned",
             extraProps = screeningCompletionProps(),
           )
@@ -893,7 +951,14 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     }
   }
 
-  fun activeScreeningId(): String? = screeningId
+  fun activeScreeningId(): String? = viewModel.screeningId
+
+  private fun extractResponseLogicalId(responseJson: String?): String? {
+    if (responseJson.isNullOrBlank()) return null
+    return runCatching {
+      JSONObject(responseJson).optString("id").takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
+    }.getOrNull()
+  }
 
   private fun isFreshRegistrationQuestionnaire(): Boolean =
     !questionnaireConfig.isReadOnly() &&
@@ -920,7 +985,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
           (if (::questionnaireConfig.isInitialized) questionnaireConfig.id else "unknown"),
         PostHogAnalytics.Props.QUESTIONNAIRE_KIND to
           (if (::questionnaireConfig.isInitialized) questionnaireKind() else "other"),
-        PostHogAnalytics.Props.SCREENING_ID to screeningId,
+        PostHogAnalytics.Props.SCREENING_ID to viewModel.screeningId,
       )
       .apply { extras.forEach { (key, value) -> put(key, value) } }
 
@@ -987,6 +1052,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     const val QUESTIONNAIRE_ACTION_PARAMETERS = "questionnaireActionParameters"
     const val QUESTIONNAIRE_RESPONSE_PREFILL = "questionnaireResponsePrefill"
     const val QUESTIONNAIRE_POPULATION_RESOURCES = "questionnairePopulationResources"
+    const val DRAFT_RESOURCE_ID = "draftResourceId"
 
     fun intentBundle(
       questionnaireConfig: QuestionnaireConfig,

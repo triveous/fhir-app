@@ -117,10 +117,9 @@ import org.smartregister.fhircore.quest.ui.main.AppMainEvent
 import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireViewModel
 import org.smartregister.fhircore.quest.ui.register.tasks.TaskCodes
 import org.smartregister.fhircore.engine.util.FeatureFlagUtil
+import org.smartregister.fhircore.quest.util.DraftsUtils
 import org.smartregister.fhircore.quest.util.DraftsUtils.getAllDraftsJsonFromSharedPreferences
 import org.smartregister.fhircore.quest.util.DraftsUtils.parseDraftResponses
-import org.smartregister.fhircore.quest.util.DraftsUtils.removeDraftFromBundle
-import org.smartregister.fhircore.quest.util.DraftsUtils.saveBundleToSharedPreferences
 import org.smartregister.fhircore.quest.util.OpensrpDateUtils.convertToDateStringToDate
 import org.smartregister.fhircore.quest.util.PostHogAnalytics
 import org.smartregister.fhircore.quest.util.TaskProgressState
@@ -1578,7 +1577,6 @@ constructor(
                     allDrafts?.entry?.fastForEach {
                         allResponses.add(it.resource as QuestionnaireResponse)
                     }
-                    allResponses.sortedByDescending { it?.meta?.lastUpdated }
                 }
             } catch (exception: Exception) {
                 Timber.e(exception, "An error occurred while getting all drafts")
@@ -1591,9 +1589,13 @@ constructor(
             }.fastMap {
                 it.resource
             }
-                .sortedByDescending { it.meta.lastUpdated }
 
-            _allSavedDraftResponseStateFlow.value = allResponses + responses
+            _allSavedDraftResponseStateFlow.value =
+                (allResponses + responses)
+                    .distinctBy {
+                        it.id?.extractLogicalIdUuid()?.takeIf { id -> id.isNotBlank() } ?: it.id
+                    }
+                    .sortedByDescending { it.meta?.lastUpdated }
             _isFetching.value = false
         }
     }
@@ -1693,85 +1695,70 @@ constructor(
             }
     }
 
-    fun deleteIfNotOldDraft(resourceId: String) {
+    /**
+     * Records the draft currently open for editing without deleting it from local storage.
+     * The stored draft is only removed once its submission commits (or when the user deletes it),
+     * so an in-session crash or OS process kill never loses the draft.
+     */
+    fun markDraftOpened(resourceId: String) {
         openedDraftId.set(resourceId)
-        viewModelScope.launch(dispatcherProvider.io()) {
-            try {
-                val parser = FhirContext.forR4Cached().newJsonParser()
-                val draftResponsesJson =
-                    getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper)
-
-                val allDrafts = parseDraftResponses(parser, draftResponsesJson)
-
-                if (allDrafts?.entry?.fastAny { it.resource?.id == resourceId } == true) {
-                    removeDraftFromBundle(allDrafts, resourceId)
-                    saveBundleToSharedPreferences(sharedPreferencesHelper, parser, allDrafts)
-                }
-            } catch (exception: Exception) {
-                Timber.e(exception, "An error occurred while deleteIfNotOldDraft")
-            }
-        }
     }
 
     /**
      * Drops the draft a submitted case came from, so it can never be reopened and submitted again.
      *
-     * Resubmitting it registers a duplicate case whose screening images are missing: the first
-     * submission already flipped those DocumentReferences to SUBMITTED and the sync worker has since
-     * purged them locally, so the reconciliation drops the now-dangling answers.
+     * When [submittedResponseId] is provided, only that exact logical ID is purged — preventing an
+     * unrelated fresh submission from ever deleting an abandoned draft.
      *
-     * The rendered list is trimmed *synchronously* before the storage work starts. [deleteIfNotOldDraft]
-     * only clears the SharedPreferences copy — an engine-backed INPROGRESS draft survives it — and
-     * [getAllDraftResponses] is asynchronous (a prefs read plus a FhirEngine search), which is the
-     * window QA tapped the stale card in after backing out of a submission.
+     * The rendered list is trimmed *synchronously* before storage work starts so a stale card can
+     * never be tapped again during async refresh.
      */
-    fun purgeSubmittedDraft() {
-        val draftId = openedDraftId.getAndSet(null) ?: return
-        val draftLogicalId = draftId.extractLogicalIdUuid()
+    fun purgeSubmittedDraft(submittedResponseId: String? = null) {
+        val submittedLogicalId =
+            if (!submittedResponseId.isNullOrBlank()) {
+                val logicalId = submittedResponseId.extractLogicalIdUuid()
+                clearOpenedDraftIfMatches(logicalId)
+                logicalId
+            } else {
+                val draftId = openedDraftId.getAndSet(null) ?: return
+                draftId.extractLogicalIdUuid()
+            }
+        if (submittedLogicalId.isBlank()) return
 
         _allSavedDraftResponseStateFlow.value =
             _allSavedDraftResponseStateFlow.value.filterNot {
-                it.id?.extractLogicalIdUuid() == draftLogicalId
+                it.id?.extractLogicalIdUuid() == submittedLogicalId
             }
 
         viewModelScope.launch(dispatcherProvider.io()) {
-            // [deleteIfNotOldDraft] takes a draft out of shared preferences the moment it is opened,
-            // and only a back-out puts it back. So finding it here means the user abandoned it
-            // earlier and this submission is a different, unrelated case — deleting it would throw
-            // away work the user still expects to see.
-            val stillPending =
-                try {
-                    val parser = FhirContext.forR4Cached().newJsonParser()
-                    parseDraftResponses(
-                        parser,
-                        getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper),
-                    )
-                        ?.entry
-                        // Compare logical ids: HAPI hands back a qualified id
-                        // ("QuestionnaireResponse/abc") for a parsed resource, while the id the
-                        // draft was opened with can be either form.
-                        ?.fastAny { it.resource?.id?.extractLogicalIdUuid() == draftLogicalId } == true
-                } catch (exception: Exception) {
-                    // Never delete on an unknown state; a stale row is recoverable, lost work is not.
-                    Timber.e(exception, "Failed to check whether draft $draftId is still pending")
-                    true
-                }
-
-            if (stillPending) {
-                Timber.i("Draft $draftId was abandoned, not submitted; leaving it in place")
-            } else {
-                // A draft held as an INPROGRESS QuestionnaireResponse in the engine has to go too,
-                // otherwise the next getAllDraftResponses() search brings it straight back. Only
-                // while it is still INPROGRESS, though — the submitted case reuses the draft's id,
-                // so [deleteDraftFromRepository] refuses once the response has been completed.
-                try {
-                    deleteDraftFromRepository(draftId)
-                } catch (exception: Exception) {
-                    Timber.e(exception, "Failed to delete submitted draft $draftId from the engine")
-                }
+            try {
+                val parser = FhirContext.forR4Cached().newJsonParser()
+                DraftsUtils.removeDrafts(
+                    sharedPreferencesHelper = sharedPreferencesHelper,
+                    parser = parser,
+                    resourceIds = listOf(submittedLogicalId),
+                )
+            } catch (exception: Exception) {
+                Timber.e(
+                    exception,
+                    "Failed to remove submitted draft $submittedLogicalId from SharedPreferences",
+                )
             }
 
-            // Restores the row if the trim above was wrong, and reflects the deletion if it was not.
+            // A draft held as an INPROGRESS QuestionnaireResponse in the engine has to go too,
+            // otherwise the next getAllDraftResponses() search brings it straight back. Only
+            // while it is still INPROGRESS, though — the submitted case reuses the draft's id,
+            // so [deleteDraftFromRepository] refuses once the response has been completed.
+            try {
+                deleteDraftFromRepository(submittedLogicalId)
+            } catch (exception: Exception) {
+                Timber.e(
+                    exception,
+                    "Failed to delete submitted draft $submittedLogicalId from the engine",
+                )
+            }
+
+            // Refresh to sync UI state with storage.
             getAllDraftResponses()
         }
     }
@@ -1791,27 +1778,31 @@ constructor(
          * routinely submitted while a different instance is the one handling the result event.
          */
         private val openedDraftId = AtomicReference<String?>(null)
+
+        fun clearOpenedDraftIfMatches(resourceId: String?) {
+            if (resourceId.isNullOrBlank()) return
+            val targetLogicalId = resourceId.extractLogicalIdUuid()
+            val current = openedDraftId.get()
+            if (current != null && current.extractLogicalIdUuid() == targetLogicalId) {
+                openedDraftId.compareAndSet(current, null)
+            }
+        }
     }
 
     fun softDeleteDraft(resourceId: String) {
         viewModelScope.launch(dispatcherProvider.io()) {
             try {
                 val parser = FhirContext.forR4Cached().newJsonParser()
-
-                val draftResponsesJson =
-                    getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper)
-
-                val allDrafts = parseDraftResponses(parser, draftResponsesJson)
-
-                if (allDrafts?.entry?.fastAny { it.resource?.id == resourceId } == true) {
-                    saveBundleToSharedPreferences(
-                        sharedPreferencesHelper,
-                        parser,
-                        removeDraftFromBundle(allDrafts, resourceId)
+                val removedFromPrefs =
+                    DraftsUtils.removeDrafts(
+                        sharedPreferencesHelper = sharedPreferencesHelper,
+                        parser = parser,
+                        resourceIds = listOf(resourceId),
                     )
-                } else {
+                if (!removedFromPrefs) {
                     deleteDraftFromRepository(resourceId)
                 }
+                clearOpenedDraftIfMatches(resourceId)
                 refreshData()
             } catch (exception: Exception) {
                 Timber.e(exception, "An error occurred while softDeleteDraft")
@@ -1841,16 +1832,13 @@ constructor(
         val logicalId = resourceId.extractLogicalIdUuid()
         val storedDraft =
             try {
-                fhirEngine.get(ResourceType.QuestionnaireResponse, logicalId) as QuestionnaireResponse
-            } catch (notFound: ResourceNotFoundException) {
+                fhirEngine.get(ResourceType.QuestionnaireResponse, logicalId) as? QuestionnaireResponse
+            } catch (_: ResourceNotFoundException) {
                 // Only ever lived in shared preferences; there is nothing in the engine to delete.
-                null
-            }
+                return
+            } ?: return
 
-        if (
-            storedDraft != null &&
-            storedDraft.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS
-        ) {
+        if (storedDraft.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
             Timber.i(
                 "QuestionnaireResponse %s is %s, not a draft; keeping it — its case has been submitted",
                 logicalId,

@@ -160,6 +160,9 @@ constructor(
   fun isApplicationConfigurationLoaded(): Boolean =
     configurationRegistry.configsJsonMap.containsKey(ConfigType.Application.name)
 
+  fun isNavigationConfigurationLoaded(): Boolean =
+    configurationRegistry.configsJsonMap.containsKey(ConfigType.Navigation.name)
+
   val navigationConfiguration: NavigationConfiguration by lazy {
     configurationRegistry.retrieveConfiguration(ConfigType.Navigation)
   }

@@ -367,7 +367,7 @@ class RegisterFragment : Fragment(), OnSyncListener {
     // The case is registered, so the draft it came from must disappear before the user can get back
     // to this screen — a reopened draft submits the same case again, and that second submission
     // arrives with its screening images stripped.
-    registerViewModel.purgeSubmittedDraft()
+    registerViewModel.purgeSubmittedDraft(questionnaireSubmission.questionnaireResponse.id)
 
     if (questionnaireSubmission.questionnaireConfig.saveQuestionnaireResponse) {
       appMainViewModel.run {

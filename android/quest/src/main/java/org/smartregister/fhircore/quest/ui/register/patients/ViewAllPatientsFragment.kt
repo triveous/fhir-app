@@ -88,6 +88,12 @@ class ViewAllPatientsFragment : Fragment(), OnSyncListener {
     container: ViewGroup?,
     savedInstanceState: Bundle?,
   ): View {
+    if (
+      !appMainViewModel.isApplicationConfigurationLoaded() ||
+        !appMainViewModel.isNavigationConfigurationLoaded()
+    ) {
+      return View(requireContext())
+    }
 
     from = arguments?.getString(GenericActivityArg.ARG_FROM).toString()
 
@@ -202,13 +208,16 @@ class ViewAllPatientsFragment : Fragment(), OnSyncListener {
                   QuestionnaireActivity.QUESTIONNAIRE_RESPONSE_PREFILL,
                   draft.encodeResourceToString(),
                 )
+                bundle.putString(
+                  QuestionnaireActivity.DRAFT_RESOURCE_ID,
+                  draft.id,
+                )
 
                 // Submitting a draft registers a case too, so it goes through the same gate
                 viewLifecycleOwner.lifecycleScope.launch {
                   registerViewModel.launchIfAiUpToDate(questionnaireConfigInterpolated.id) {
-                    // Only once the form really opens: backing out of it is what saves the draft
-                    // again, so a blocked or debounced launch must leave the stored draft alone
-                    registerViewModel.deleteIfNotOldDraft(draft.id)
+                    // Keep the draft stored until submission commits; backing out updates it in place.
+                    registerViewModel.markDraftOpened(draft.id)
                     (activity as QuestionnaireHandler).launchQuestionnaire(
                       context = requireActivity(),
                       questionnaireConfig = questionnaireConfigInterpolated,
@@ -228,8 +237,13 @@ class ViewAllPatientsFragment : Fragment(), OnSyncListener {
     }
   }
 
+  fun onQuestionnaireSubmitted(submittedResponseId: String?) {
+    registerViewModel.purgeSubmittedDraft(submittedResponseId)
+  }
+
   override fun onResume() {
     super.onResume()
+    if (!appMainViewModel.isApplicationConfigurationLoaded()) return
     registerViewModel.getAllPatients()
     registerViewModel.getAllSyncedPatients()
     registerViewModel.getAllDraftResponses()

@@ -19,12 +19,16 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 import org.hl7.fhir.r4.model.IdType
 import org.hl7.fhir.r4.model.QuestionnaireResponse
+import org.smartregister.fhircore.engine.configuration.ConfigType
+import org.smartregister.fhircore.engine.configuration.ConfigurationRegistry
 import org.smartregister.fhircore.engine.configuration.QuestionnaireConfig
+import org.smartregister.fhircore.engine.util.extension.launchActivityWithNoBackStackHistory
 import org.smartregister.fhircore.engine.util.extension.parcelable
 import org.smartregister.fhircore.engine.util.extension.serializable
 import org.smartregister.fhircore.quest.R
 import org.smartregister.fhircore.quest.event.AppEvent
 import org.smartregister.fhircore.quest.event.EventBus
+import org.smartregister.fhircore.quest.ui.appsetting.AppSettingActivity
 import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireActivity
 import org.smartregister.fhircore.quest.ui.register.profile.ProfileSectionFragment
 import org.smartregister.fhircore.quest.ui.register.patients.GenericActivityArg.ARG_FROM
@@ -62,6 +66,9 @@ class GenericActivity : AppCompatActivity(), QuestionnaireHandler {
     @Inject
     lateinit var eventBus: EventBus
 
+    @Inject
+    lateinit var configurationRegistry: ConfigurationRegistry
+
     override val startForResult =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { activityResult ->
             if (activityResult.resultCode == Activity.RESULT_OK) {
@@ -72,6 +79,14 @@ class GenericActivity : AppCompatActivity(), QuestionnaireHandler {
     @OptIn(ExperimentalMaterialApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (
+            !configurationRegistry.configsJsonMap.containsKey(ConfigType.Application.name) ||
+                !configurationRegistry.configsJsonMap.containsKey(ConfigType.Navigation.name)
+        ) {
+            Timber.w("Application configuration not loaded (process recreated); restarting bootstrap")
+            launchActivityWithNoBackStackHistory<AppSettingActivity>()
+            return
+        }
         enableEdgeToEdge()
         setContentView(R.layout.activity_generic)
         val color = ContextCompat.getColor(this, R.color.simple_light_blue_500)
@@ -147,6 +162,8 @@ class GenericActivity : AppCompatActivity(), QuestionnaireHandler {
                         as QuestionnaireConfig?
 
             if (questionnaireConfig != null && questionnaireResponse != null) {
+                (supportFragmentManager.findFragmentById(R.id.fragment_container) as? ViewAllPatientsFragment)
+                    ?.onQuestionnaireSubmitted(questionnaireResponse.id)
                 eventBus.triggerEvent(
                     AppEvent.OnSubmitQuestionnaire(
                         QuestionnaireSubmission(

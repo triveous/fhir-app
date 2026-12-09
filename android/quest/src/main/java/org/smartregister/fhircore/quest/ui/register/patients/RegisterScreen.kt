@@ -92,6 +92,7 @@ import org.smartregister.fhircore.quest.ui.main.appupdate.SoftUpdateBanner
 import org.smartregister.fhircore.quest.ui.main.appupdate.launchAppStore
 import org.smartregister.fhircore.quest.ui.main.components.FILTER
 import org.smartregister.fhircore.quest.ui.main.components.TopScreenSection
+import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireActivity
 import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireActivity.Companion.QUESTIONNAIRE_RESPONSE_PREFILL
 import org.smartregister.fhircore.quest.ui.register.components.EmptyStateSection
 import org.smartregister.fhircore.quest.ui.shared.components.AiEnableFailedDialog
@@ -142,11 +143,11 @@ fun RegisterScreen(
                         draft?.let {
                             Bundle().apply {
                                 putString(QUESTIONNAIRE_RESPONSE_PREFILL, it.encodeResourceToString())
+                                putString(QuestionnaireActivity.DRAFT_RESOURCE_ID, it.id)
                             }
                         }
-                    // Only once the form really opens: backing out of it is what saves the draft
-                    // again, so a blocked or debounced launch must leave the stored draft alone
-                    draft?.let { viewModel.deleteIfNotOldDraft(it.id) }
+                    // Keep the draft stored until submission commits; backing out updates it in place.
+                    draft?.let { viewModel.markDraftOpened(it.id) }
                     actions.handleClickEvent(navController, bundle = bundle)
                 }
             }

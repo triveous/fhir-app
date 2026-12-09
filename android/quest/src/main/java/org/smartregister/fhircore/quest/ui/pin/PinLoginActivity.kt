@@ -35,6 +35,7 @@ import org.smartregister.fhircore.quest.ui.appsetting.AppSettingActivity
 import org.smartregister.fhircore.quest.ui.login.LoginActivity
 import org.smartregister.fhircore.quest.ui.main.AppMainActivity
 import org.smartregister.p2p.P2PLibrary
+import timber.log.Timber
 
 @AndroidEntryPoint
 class PinLoginActivity : BaseMultiLanguageActivity() {
@@ -48,6 +49,11 @@ class PinLoginActivity : BaseMultiLanguageActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    if (!pinViewModel.isApplicationConfigurationLoaded()) {
+      Timber.w("Application configuration not loaded (process recreated); restarting bootstrap")
+      launchActivityWithNoBackStackHistory<AppSettingActivity>()
+      return
+    }
     this.applyWindowInsetListener()
     val pinSetup = intent.extras?.getBoolean(PIN_SETUP) ?: false
     pinViewModel.apply {
