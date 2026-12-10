@@ -215,6 +215,7 @@ class RegisterFragment : Fragment(), OnSyncListener {
 
   override fun onStop() {
     super.onStop()
+    registerViewModel.cancelRegisterRefreshJobs()
     registerViewModel.searchText.value = "" // Clear the search term
   }
 

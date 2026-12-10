@@ -44,6 +44,8 @@ class FeatureFlagUtil @Inject constructor(
     @Volatile private var cachedAiModelConfig: AiModelConfig = AiModelConfig.NONE
     /** What this process last wrote to disk for the AI model settings, keyed by resource id. */
     @Volatile private var lastPersistedAiModelConfig: Pair<String, AiModelConfig>? = null
+    @Volatile private var lastPersistedFeatureFlags: Pair<String, Map<String, Boolean>>? = null
+    @Volatile private var lastPersistedAppUpdateConfig: Pair<String, AppUpdateConfig>? = null
 
     /**
      * True when the last [refreshFromServer] could not get the flags: a timeout, a server error or
@@ -203,8 +205,14 @@ class FeatureFlagUtil @Inject constructor(
         val aiModelConfig = basic.toAiModelConfig()
         cachedFlags = flags
         cachedUpdateConfig = updateConfig
-        sharedPreferencesHelper.saveLastKnownFeatureFlags(resourceId, flags)
-        sharedPreferencesHelper.saveLastKnownAppUpdateConfig(resourceId, updateConfig)
+        if (lastPersistedFeatureFlags != resourceId to flags) {
+            sharedPreferencesHelper.saveLastKnownFeatureFlags(resourceId, flags)
+            lastPersistedFeatureFlags = resourceId to flags
+        }
+        if (lastPersistedAppUpdateConfig != resourceId to updateConfig) {
+            sharedPreferencesHelper.saveLastKnownAppUpdateConfig(resourceId, updateConfig)
+            lastPersistedAppUpdateConfig = resourceId to updateConfig
+        }
         // Every flag read lands here and the prefs write is a disk write, so only write on change.
         if (lastPersistedAiModelConfig != resourceId to aiModelConfig) {
             sharedPreferencesHelper.saveLastKnownAiModelConfig(resourceId, aiModelConfig)

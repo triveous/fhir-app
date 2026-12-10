@@ -29,7 +29,6 @@ import androidx.core.content.FileProvider
 import androidx.core.os.bundleOf
 import androidx.lifecycle.lifecycleScope
 import com.bumptech.glide.Glide
-import com.bumptech.glide.request.target.Target
 import com.google.android.fhir.FhirEngine
 import com.google.android.fhir.FhirEngineProvider
 import com.google.android.fhir.datacapture.extensions.MimeType
@@ -51,7 +50,13 @@ import com.google.android.material.snackbar.Snackbar
 import com.google.gson.Gson
 import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.WeakHashMap
 import org.hl7.fhir.r4.model.Attachment
 import org.hl7.fhir.r4.model.DecimalType
 import org.hl7.fhir.r4.model.DocumentReference
@@ -113,6 +118,7 @@ internal object CustomAttachmentViewHolderFactory :
             private lateinit var fhirEngine: FhirEngine
             private var sharedPreferencesHelper: SharedPreferencesHelper? = null
             private var aiInferenceEnabled: Boolean = false
+            private var pendingPreviewJob: Job? = null
 
             override fun init(itemView: View) {
 
@@ -139,12 +145,12 @@ internal object CustomAttachmentViewHolderFactory :
                 fileDeleteButton = itemView.findViewById(R.id.file_delete)
                 context = itemView.context.tryUnwrapContext()!!
                 fhirEngine = FhirEngineProvider.getInstance(context.applicationContext)
-                sharedPreferencesHelper = SharedPreferencesHelper(itemView.context, Gson())
+                sharedPreferencesHelper = SharedPreferencesHelper(context.applicationContext, sharedGson)
                 val featureFlagUtil = EntryPointAccessors
                     .fromApplication(context.applicationContext, FeatureFlagUtilEntryPoint::class.java)
                     .featureFlagUtil()
                 context.lifecycleScope.launch {
-                    aiInferenceEnabled = featureFlagUtil.isAiInferenceEnabled()
+                    aiInferenceEnabled = getOrFetchAiInferenceEnabled(context, featureFlagUtil)
                 }
             }
 
@@ -161,6 +167,8 @@ internal object CustomAttachmentViewHolderFactory :
                     ?: savedValue.orEmpty()
 
             override fun bind(questionnaireViewItem: QuestionnaireViewItem) {
+                pendingPreviewJob?.cancel()
+                pendingPreviewJob = null
                 this.questionnaireViewItem = questionnaireViewItem
                 header.bind(questionnaireViewItem)
                 header.showRequiredOrOptionalTextInHeaderView(questionnaireViewItem)
@@ -319,17 +327,35 @@ internal object CustomAttachmentViewHolderFactory :
                 attachment: Attachment,
                 questionnaireItem: Questionnaire.QuestionnaireItemComponent
             ) {
-                // Display image preview logic
                 val attachmentTitle = attachment.title ?: ""
-                val attachmentUri = getFileUri(attachment.title ?: "")
-                loadPhotoPreview(attachmentUri, attachmentTitle, questionnaireItem)
+                val itemLinkId = questionnaireItem.linkId
+                pendingPreviewJob?.cancel()
+                pendingPreviewJob =
+                    context.lifecycleScope.launch {
+                        val attachmentUri = withContext(Dispatchers.IO) { getFileUri(attachmentTitle) }
+                        if (
+                            !context.isFinishing &&
+                                !context.isDestroyed &&
+                                questionnaireViewItem.questionnaireItem.linkId == itemLinkId &&
+                                questionnaireViewItem.answers.firstOrNull()?.valueAttachment?.title == attachment.title
+                        ) {
+                            loadPhotoPreview(attachmentUri, attachmentTitle, questionnaireItem)
+                        }
+                    }
             }
 
             fun getFileUri(imageFileName: String): Uri {
-                //Existing images in the drafts will be in cache
-                //New images will be in files folder
-                //Try cache first for better backward compatibility
+                // Existing images in drafts live in cache; new images live in filesDir.
+                // Check direct File metadata first to avoid opening streams repeatedly on resume/bind.
                 if (imageFileName.isNotEmpty()) {
+                    val cacheCandidate = File(context.cacheDir, imageFileName)
+                    if (cacheCandidate.isFile && cacheCandidate.length() > 0L) {
+                        return Uri.parse(IMAGE_CACHE_BASE_URI + imageFileName)
+                    }
+                    val filesCandidate = File(context.filesDir, imageFileName)
+                    if (filesCandidate.isFile && filesCandidate.length() > 0L) {
+                        return Uri.parse(IMAGE_FILES_BASE_URI + imageFileName)
+                    }
                     val urisToTry = listOf(
                         Uri.parse(IMAGE_CACHE_BASE_URI + imageFileName),
                         Uri.parse(IMAGE_FILES_BASE_URI + imageFileName)
@@ -354,6 +380,8 @@ internal object CustomAttachmentViewHolderFactory :
 
             private fun clearAttachmentPreview() {
                 // Clear attachment preview logic
+                pendingPreviewJob?.cancel()
+                pendingPreviewJob = null
                 photoPreview.visibility = View.GONE
                 Glide.with(context).clear(photoThumbnail)
                 photoTitle.text = ""
@@ -819,6 +847,8 @@ internal object CustomAttachmentViewHolderFactory :
 
 
             private fun clearPhotoPreview() {
+                pendingPreviewJob?.cancel()
+                pendingPreviewJob = null
                 photoPreview.visibility = View.GONE
                 Glide.with(context).clear(photoThumbnail)
                 photoTitle.text = ""
@@ -866,15 +896,18 @@ internal object CustomAttachmentViewHolderFactory :
 
                 dialog.setContentView(rootLayout)
 
-                // Full-screen viewer is zoomable, so load the original full-resolution image
-                // (no downsample, no crop) to keep it sharp when zoomed. Falls back to a
-                // downsampled load if the full decode runs out of memory, so it never crashes.
+                // Full-screen viewer is zoomable, so load at a bounded max dimension (2048px)
+                // instead of raw sensor resolution (~36-64MB ARGB_8888), with a default fallback.
                 Glide.with(context)
                     .load(imageUri)
-                    .dontTransform()
-                    .override(Target.SIZE_ORIGINAL)
+                    .fitCenter()
+                    .override(PREVIEW_MAX_DIMENSION_PX)
                     .error(Glide.with(context).load(imageUri))
                     .into(imageView)
+
+                dialog.setOnDismissListener {
+                    runCatching { Glide.with(context).clear(imageView) }
+                }
 
                 closeButton.setOnClickListener {
                     dialog.dismiss()
@@ -937,11 +970,12 @@ internal object CustomAttachmentViewHolderFactory :
             }
 
             private fun onViewPhotoClicked(view: View) {
+                val fileTitle = questionnaireViewItem.answers.firstOrNull()?.valueAttachment?.title ?: ""
                 context.lifecycleScope.launch {
-                    val attachmentUri = getFileUri(
-                        questionnaireViewItem.answers.first().valueAttachment.title ?: ""
-                    )
-                    showFullScreenImageDialog(context, attachmentUri)
+                    val attachmentUri = withContext(Dispatchers.IO) { getFileUri(fileTitle) }
+                    if (!context.isFinishing && !context.isDestroyed) {
+                        showFullScreenImageDialog(context, attachmentUri)
+                    }
                 }
             }
 
@@ -1152,6 +1186,39 @@ internal object CustomAttachmentViewHolderFactory :
 
         "content://${BuildConfig.APPLICATION_ID}.fileprovider/cache/"
 
+    private val sharedGson = Gson()
+
+    private const val PREVIEW_MAX_DIMENSION_PX = 2048
+
+    internal val DOCUMENT_REFERENCE_ID_REGEX = Regex("DocumentReference/([^/]+)/")
+
+    private val activityAiFlagCache = WeakHashMap<AppCompatActivity, Deferred<Boolean>>()
+
+    private suspend fun getOrFetchAiInferenceEnabled(
+        activity: AppCompatActivity,
+        featureFlagUtil: FeatureFlagUtil,
+    ): Boolean {
+        val deferred =
+            synchronized(activityAiFlagCache) {
+                activityAiFlagCache[activity]?.takeIf { !it.isCancelled }
+                    ?: activity.lifecycleScope
+                        .async(Dispatchers.IO) { featureFlagUtil.isAiInferenceEnabled() }
+                        .also { activityAiFlagCache[activity] = it }
+            }
+        return try {
+            deferred.await()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            synchronized(activityAiFlagCache) {
+                if (activityAiFlagCache[activity] === deferred) {
+                    activityAiFlagCache.remove(activity)
+                }
+            }
+            false
+        }
+    }
+
     val EXTRA_MIME_TYPE_KEY = "mime_type"
 
     val EXTRA_SAVED_PHOTO_URI_KEY = "saved_photo_uri"
@@ -1244,7 +1311,7 @@ fun DocumentReference.getUrl(sharedPreferencesHelper: SharedPreferencesHelper?):
  */
 internal fun extractDocumentReferenceId(url: String?): String? {
     if (url == null) return null
-    return Regex("DocumentReference/([^/]+)/").find(url)?.groupValues?.get(1)
+    return CustomAttachmentViewHolderFactory.DOCUMENT_REFERENCE_ID_REGEX.find(url)?.groupValues?.get(1)
 }
 
 /** Why [purgeDraftDocumentReferenceIfSafe] did or did not remove anything. */

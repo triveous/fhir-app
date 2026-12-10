@@ -55,7 +55,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.bumptech.glide.Glide.with
 import com.bumptech.glide.load.engine.DiskCacheStrategy
-import com.bumptech.glide.request.target.Target
 import com.bumptech.glide.signature.ObjectKey
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -93,6 +92,7 @@ import org.smartregister.fhircore.quest.ml.AiModelSelection
 import org.smartregister.fhircore.quest.ml.AiModelSelector
 import org.smartregister.fhircore.quest.ml.ModelCatalog
 import org.smartregister.fhircore.quest.ml.OnnxScreeningPipeline
+import org.smartregister.fhircore.quest.ml.PyTorchModuleCache
 import org.smartregister.fhircore.quest.ml.RuleSource
 import org.smartregister.fhircore.quest.ml.ScreeningOutputInterpreter
 import org.smartregister.fhircore.quest.util.ImageQualityAnalyzer
@@ -116,6 +116,9 @@ class CameraxLauncherFragment : DialogFragment() {
     // Picks the site's model + combine rule, locked per screening (ai-model on the feature flags).
     @Inject
     lateinit var aiModelSelector: AiModelSelector
+
+    @Inject
+    lateinit var pyTorchModuleCache: PyTorchModuleCache
 
     // The model this screening runs; set by initModelJob (or on first submit) when AI is on.
     @Volatile private var aiSelection: AiModelSelection? = null
@@ -185,6 +188,8 @@ class CameraxLauncherFragment : DialogFragment() {
     // Key ("path#previewVersion") currently shown in the captured-photo preview, so render() only
     // (re)loads the image when the file or its manual-rotation version changes.
     private var lastPreviewKey: String? = null
+    private lateinit var appFilesDir: File
+    private var photoDelivered: Boolean = false
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -209,6 +214,7 @@ class CameraxLauncherFragment : DialogFragment() {
         super.onCreate(savedInstanceState)
         //setStyle(STYLE_NO_FRAME, android.R.style.Theme_Holo_Light)
         setStyle(DialogFragment.STYLE_NORMAL, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        appFilesDir = requireContext().applicationContext.filesDir
         screeningId = arguments?.getString(ARG_SCREENING_ID)
         cameraxViewModel.setScreeningId(screeningId)
         // Warm up the camera provider now (its first initialization is the cold-start cost) so the
@@ -322,9 +328,11 @@ class CameraxLauncherFragment : DialogFragment() {
 
         retakeButton.setOnClickListener {
             if (cameraxViewModel.uiState.value.isRotating) return@setOnClickListener
+            val discardedPath = cameraxViewModel.uiState.value.capturedFilePath
             // onRetake() flips back to capture mode (shutter stays disabled until the camera
             // rebinds, which avoids reopening the retake race) and bumps the retake counter.
             cameraxViewModel.onRetake()
+            deleteOrphanCaptureFile(discardedPath)
             checkPermissionAndStartCamera()
         }
 
@@ -459,12 +467,9 @@ class CameraxLauncherFragment : DialogFragment() {
     }
 
     /**
-     * Loads the captured photo into the zoomable preview at its original resolution. By default
-     * Glide downsamples to the view size, which looks soft when the user pinch-zooms (the server
-     * copy is the full file, so it looks sharper there). `Target.SIZE_ORIGINAL` + `dontTransform()`
-     * load the full, uncropped image; the [ZoomableImageView]'s fitCenter handles on-screen
-     * scaling. If the full decode runs out of memory, `error()` falls back to a downsampled load so
-     * the user always sees the photo and the app never crashes.
+     * Loads the captured photo into the zoomable preview at a bounded max dimension so pinch-zoom
+     * stays sharp on 1080p screens without decoding multi-dozen-MB full-sensor ARGB_8888 bitmaps.
+     * Falls back to a default-sized load if the bounded decode runs out of memory.
      */
     private fun showCapturedPreview(file: File, previewVersion: Int) {
         val ctx = context ?: return
@@ -474,8 +479,8 @@ class CameraxLauncherFragment : DialogFragment() {
             .signature(cacheKey)
             .diskCacheStrategy(DiskCacheStrategy.NONE)
             .skipMemoryCache(true)
-            .dontTransform()
-            .override(Target.SIZE_ORIGINAL)
+            .fitCenter()
+            .override(PREVIEW_MAX_DIMENSION_PX)
             .error(
                 with(ctx)
                     .load(file)
@@ -484,6 +489,18 @@ class CameraxLauncherFragment : DialogFragment() {
                     .skipMemoryCache(true)
             )
             .into(previewImage)
+    }
+
+    override fun onDestroyView() {
+        if (::focusRing.isInitialized) {
+            focusRing.removeCallbacks(hideFocusRingRunnable)
+            focusRing.animate().cancel()
+        }
+        if (::previewImage.isInitialized) {
+            runCatching { with(this).clear(previewImage) }
+        }
+        lastPreviewKey = null
+        super.onDestroyView()
     }
 
     override fun onStart() {
@@ -537,11 +554,17 @@ class CameraxLauncherFragment : DialogFragment() {
         }
     }
 
-    /** Plays the standard-camera capture feedback: shutter sound, button bounce and screen flash. */
-    private fun playCaptureFeedback() {
+    /**
+     * Plays shutter sound and screen flash only after the camera HAL finishes capturing the still,
+     * so the worker/participant holds steady until exposure completes.
+     */
+    private fun playCaptureCompletedFeedback() {
         runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) }
-        animateShutterPress()
-        animateCaptureFlash()
+        activity?.runOnUiThread {
+            if (isAdded && view != null) {
+                animateCaptureFlash()
+            }
+        }
     }
 
     /** Quick scale-down/up on the shutter button so the tap feels tactile. */
@@ -577,15 +600,14 @@ class CameraxLauncherFragment : DialogFragment() {
     private suspend fun isAiInferenceEnabled(): Boolean =
         featureFlagUtil.isAiInferenceEnabled()
 
-    private fun initModel() {
+    private suspend fun initModel() {
         try {
-            module6 = Module.load(getAssetPath(requireContext(), "model6.pt"))
-            module8 = Module.load(getAssetPath(requireContext(), "model8.pt"))
-            module82 = Module.load(getAssetPath(requireContext(), "model82.pt"))
+            val loaded = pyTorchModuleCache.loadAll()
+            module6 = loaded.module6
+            module8 = loaded.module8
+            module82 = loaded.module82
         } catch (e: Exception) {
-            Log.e("OCS", "Error reading assets", e)
-        } finally {
-            //progressBar.visibility = View.GONE
+            Timber.e(e, "Error loading PyTorch models")
         }
     }
 
@@ -778,10 +800,9 @@ class CameraxLauncherFragment : DialogFragment() {
         // beginCapture() applies the re-entrancy guard, disables the shutter (via state), records
         // the start time and marks the screening step. It returns false if a capture is in flight.
         if (!cameraxViewModel.beginCapture()) return
-        // Immediate, standard-camera feedback so the user knows the photo was taken and doesn't
-        // tap again: shutter sound, a button "press" bounce and a quick white screen flash. The
-        // progress spinner over the shutter (driven by render) covers the rest of the capture.
-        playCaptureFeedback()
+        // Give immediate tactile press feedback while captureProgress spins; shutter click + white
+        // flash fire in onImageSaved() once exposure actually completes so subjects hold still.
+        animateShutterPress()
         try {
             val file = File.createTempFile("IMG_", ".jpeg", requireContext().filesDir)
             val outputOptions = ImageCapture.OutputFileOptions.Builder(file).build()
@@ -796,6 +817,7 @@ class CameraxLauncherFragment : DialogFragment() {
                 outputOptions, cameraExecutor, object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                         cameraControl.enableTorch(false)
+                        playCaptureCompletedFeedback()
                         // Canonicalize + level any residual roll tilt + center-crop 4:3 -> 1:1 on
                         // cameraExecutor BEFORE preview / AI / attach so every consumer (3-class
                         // app, 3-class server, binary app, review UI, doctor web viewer) sees the
@@ -900,29 +922,6 @@ class CameraxLauncherFragment : DialogFragment() {
             null
         }
     }
-    fun getAssetPath(context: Context, assetName: String): String? {
-        val assetManager = context.assets
-        val assetInputStream = assetManager.open(assetName) ?: return null
-        val internalFile = File(context.filesDir, assetName)
-
-        try {
-            internalFile.createNewFile()
-            val outputStream = FileOutputStream(internalFile)
-
-            val buffer = ByteArray(1024)
-            var bytesRead: Int
-            while (assetInputStream.read(buffer).also { bytesRead = it } > 0) {
-                outputStream.write(buffer, 0, bytesRead)
-            }
-            outputStream.close()
-            return internalFile.absolutePath
-        } catch (e: IOException) {
-            e.printStackTrace()
-            return null // Indicate failure to get asset path
-        } finally {
-            assetInputStream.close() // Ensure closing the stream even on exceptions
-        }
-    }
 
     private fun convertRGBtoBGR(inputTensor: Tensor): Tensor? {
         return try {
@@ -998,12 +997,15 @@ class CameraxLauncherFragment : DialogFragment() {
 
             Imgproc.cvtColor(sourceMat, rgbMat, Imgproc.COLOR_BGR2RGB)
             val processedImage = Bitmap.createBitmap(rgbMat.cols(), rgbMat.rows(), Bitmap.Config.ARGB_8888)
-            Utils.matToBitmap(rgbMat, processedImage)
-
-            val mean = floatArrayOf(0.0f, 0.0f, 0.0f)
-            val std = floatArrayOf(1f, 1f, 1f)
-
-            val inputTensor = TensorImageUtils.bitmapToFloat32Tensor(processedImage, mean, std)
+            val inputTensor =
+                try {
+                    Utils.matToBitmap(rgbMat, processedImage)
+                    val mean = floatArrayOf(0.0f, 0.0f, 0.0f)
+                    val std = floatArrayOf(1f, 1f, 1f)
+                    TensorImageUtils.bitmapToFloat32Tensor(processedImage, mean, std)
+                } finally {
+                    processedImage.recycle()
+                }
             val bgrTensor = convertRGBtoBGR(inputTensor) ?: throw IllegalStateException("Failed to convert RGB to BGR")
             val inputIValue = IValue.from(bgrTensor)
 
@@ -1085,7 +1087,8 @@ class CameraxLauncherFragment : DialogFragment() {
                     val selection = aiModelSelector.forScreening(screeningId).also { aiSelection = it }
                     val active = (selection as? AiModelSelection.Ready)?.active
                     if (active != null && !onnxScreeningPipeline.canRun(active.model) &&
-                        active.model.pyTorchFallback && module6 == null
+                        active.model.pyTorchFallback &&
+                        (module6 == null || module8 == null || module82 == null)
                     ) {
                         initModel()
                     }
@@ -1109,6 +1112,7 @@ class CameraxLauncherFragment : DialogFragment() {
                 deviceMetrics = DeviceMetrics.snapshot(requireContext()),
             )
 
+            photoDelivered = true
             setFragmentResult(CAMERA_RESULT_KEY, Bundle().apply {
                 putString(CAMERA_RESULT_URI_KEY, captureResult.uri)
                 captureResult.stringExtras.forEach { (key, value) -> putString(key, value) }
@@ -1130,6 +1134,9 @@ class CameraxLauncherFragment : DialogFragment() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (!photoDelivered && activity?.isChangingConfigurations != true) {
+            deleteOrphanCaptureFile(cameraxViewModel.uiState.value.capturedFilePath)
+        }
         orientationMonitor?.stop()
         orientationMonitor = null
         if(this::cameraExecutor.isInitialized){
@@ -1137,6 +1144,23 @@ class CameraxLauncherFragment : DialogFragment() {
         }
         shutterSound?.release()
         shutterSound = null
+    }
+
+    private fun deleteOrphanCaptureFile(path: String?) {
+        if (path.isNullOrBlank() || !::appFilesDir.isInitialized) return
+        val filesRoot = appFilesDir
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                val file = File(path)
+                if (
+                    file.name.startsWith("IMG_") &&
+                        file.parentFile?.canonicalPath == filesRoot.canonicalPath &&
+                        file.exists()
+                ) {
+                    file.delete()
+                }
+            }.onFailure { Timber.w(it, "Failed to delete discarded capture file %s", path) }
+        }
     }
 
     private data class ImageProcessingResult(
@@ -1149,6 +1173,7 @@ class CameraxLauncherFragment : DialogFragment() {
 
     companion object {
         private const val ICON_ROTATE_ANIM_MS = 200L
+        private const val PREVIEW_MAX_DIMENSION_PX = 2048
         private const val ARG_SAVED_PHOTO_URI = "arg_saved_photo_uri"
         private const val ARG_SCREENING_ID = "arg_screening_id"
         private const val MODEL_VERSION = "v38"
