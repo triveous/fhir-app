@@ -25,7 +25,13 @@ import com.google.android.fhir.db.ResourceNotFoundException
 import com.google.android.fhir.get
 import com.google.android.fhir.knowledge.KnowledgeManager
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.ByteString.Companion.decodeBase64
@@ -97,6 +103,7 @@ constructor(
 
   val configsJsonMap = mutableMapOf<String, String>()
   val configCacheMap = mutableMapOf<String, Configuration>()
+  private val reloadMutex = Mutex()
   val localizationHelper: LocalizationHelper by lazy { LocalizationHelper(this) }
   private val supportedFileExtensions = listOf("json", "properties")
   private var _isNonProxy = BuildConfig.IS_NON_PROXY_APK
@@ -271,6 +278,18 @@ constructor(
     context: Context,
     configsLoadedCallback: (Boolean) -> Unit = {},
   ) {
+    loadConfigurationsInternal(
+      appId = appId,
+      context = context,
+      configsLoadedCallback = configsLoadedCallback,
+    )
+  }
+
+  private suspend fun loadConfigurationsInternal(
+    appId: String,
+    context: Context,
+    configsLoadedCallback: ((Boolean) -> Unit)?,
+  ) {
     // Reset configurations before loading new ones
     configCacheMap.clear()
 
@@ -313,7 +332,9 @@ constructor(
         }
       } catch (fileNotFoundException: FileNotFoundException) {
         Timber.e("Missing app configs for app ID: $parsedAppId", fileNotFoundException)
-        withContext(dispatcherProvider.main()) { configsLoadedCallback(false) }
+        configsLoadedCallback?.let { callback ->
+          withContext(dispatcherProvider.main()) { callback(false) }
+        }
       }
     } else {
       val composition = fhirEngine.searchCompositionByIdentifier(parsedAppId)
@@ -324,10 +345,16 @@ constructor(
         // before the new tenant's configs have synced). Report failure so the UI leaves the
         // "Initializing settings" loader instead of hanging on it indefinitely.
         Timber.e("No composition found locally for appId: $parsedAppId")
-        withContext(dispatcherProvider.main()) { configsLoadedCallback(false) }
+        configsLoadedCallback?.let { callback ->
+          withContext(dispatcherProvider.main()) { callback(false) }
+        }
       }
     }
   }
+
+  fun isCoreConfigurationLoaded(requireNavigation: Boolean = false): Boolean =
+    configsJsonMap.containsKey(ConfigType.Application.name) &&
+      (!requireNavigation || configsJsonMap.containsKey(ConfigType.Navigation.name))
 
   /**
    * Ensure the in-memory [configsJsonMap] is populated before configurations are read. After
@@ -335,18 +362,58 @@ constructor(
    * read configs without the `AppSettingActivity` bootstrap having run, leaving the map empty and
    * causing `NoSuchElementException` ("Key application is missing in the map"). This reloads configs
    * from the local FHIR DB (or assets for a `/debug` appId) using the persisted appId. Returns true
-   * when the application configuration is available afterwards.
+   * when the required configurations are available afterwards.
    */
-  suspend fun loadConfigurationsIfNotLoaded(context: Context): Boolean {
-    if (configsJsonMap.containsKey(ConfigType.Application.name)) return true
-    val appId = sharedPreferencesHelper.read(SharedPreferenceKey.APP_ID.name, null)?.trimEnd()
-    if (appId.isNullOrEmpty()) {
-      Timber.w("Cannot reload configurations: no appId persisted")
-      return false
+  suspend fun loadConfigurationsIfNotLoaded(
+    context: Context,
+    requireNavigation: Boolean = false,
+  ): Boolean {
+    if (isCoreConfigurationLoaded(requireNavigation)) return true
+    return reloadMutex.withLock {
+      if (isCoreConfigurationLoaded(requireNavigation)) return@withLock true
+      val appId = sharedPreferencesHelper.read(SharedPreferenceKey.APP_ID.name, null)?.trimEnd()
+      if (appId.isNullOrEmpty()) {
+        Timber.w("Cannot reload configurations: no appId persisted")
+        return@withLock false
+      }
+      Timber.i("Configurations not in memory (process recreated); reloading for appId $appId")
+      try {
+        loadConfigurationsInternal(
+          appId = appId,
+          context = context.applicationContext,
+          configsLoadedCallback = null,
+        )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (exception: Exception) {
+        Timber.e(exception, "Failed to reload configurations for appId $appId")
+        return@withLock false
+      }
+      isCoreConfigurationLoaded(requireNavigation)
     }
-    Timber.i("Configurations not in memory (process recreated); reloading for appId $appId")
-    loadConfigurations(appId, context)
-    return configsJsonMap.containsKey(ConfigType.Application.name)
+  }
+
+  /**
+   * Reloads configurations synchronously from the local FHIR DB when Android recreates an
+   * Activity in a fresh process after screen lock / low-memory kill. Returns immediately without
+   * blocking when configs are already in memory. Purely local (no network, no sync trigger).
+   */
+  fun ensureConfigurationsLoadedBlocking(
+    context: Context,
+    requireNavigation: Boolean = false,
+    timeoutMs: Long = PROCESS_RECREATION_RELOAD_TIMEOUT_MS,
+  ): Boolean {
+    if (isCoreConfigurationLoaded(requireNavigation)) return true
+    return try {
+      runBlocking(Dispatchers.IO) {
+        withTimeoutOrNull(timeoutMs) {
+          loadConfigurationsIfNotLoaded(context.applicationContext, requireNavigation)
+        } ?: false
+      }
+    } catch (exception: Exception) {
+      Timber.e(exception, "Failed to reload configurations after process death")
+      false
+    }
   }
 
   private suspend fun populateConfigurationsMap(
@@ -354,7 +421,7 @@ constructor(
     composition: Composition,
     loadFromAssets: Boolean,
     appId: String,
-    configsLoadedCallback: (Boolean) -> Unit,
+    configsLoadedCallback: ((Boolean) -> Unit)?,
   ) {
     if (loadFromAssets) {
       retrieveAssetConfigs(context, appId).forEach { fileName ->
@@ -386,13 +453,15 @@ constructor(
               configsJsonMap[configIdentifier] = configBinary.content.decodeToString()
             } catch (resourceNotFoundException: ResourceNotFoundException) {
               Timber.e("Missing Binary file with ID :$extractedId")
-              withContext(dispatcherProvider.main()) { configsLoadedCallback(false) }
+              configsLoadedCallback?.let { callback ->
+                withContext(dispatcherProvider.main()) { callback(false) }
+              }
             }
           }
         }
       }
     }
-    configsLoadedCallback(true)
+    configsLoadedCallback?.invoke(true)
   }
 
   private fun isAppConfig(referenceResourceType: String) =
@@ -822,6 +891,7 @@ constructor(
     const val TYPE_REFERENCE_DELIMITER = "/"
     const val DEFAULT_COUNT = 200
     const val SORT_BY_ID = "_id"
+    const val PROCESS_RECREATION_RELOAD_TIMEOUT_MS = 5_000L
 
     /**
      * The list of resources whose types can be synced down as part of the Composition configs.

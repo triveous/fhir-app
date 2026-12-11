@@ -332,6 +332,92 @@ class QuestionnaireDraftAndSubmissionSafetyTest {
       assertEquals("", result.missingReferences.single().linkId)
     }
 
+  @Test
+  fun `autosaveDraftForBackground saves draft in place without locking submit and cleanup leaves zero duplicates`() =
+    runTest(testDispatcher) {
+      viewModel.autosaveDraftForBackground(
+        registrationResponse(id = "draft-auto-1", givenName = "First"),
+      )
+      advanceUntilIdle()
+      viewModel.autosaveDraftForBackground(
+        registrationResponse(id = "draft-auto-1", givenName = "Second"),
+      )
+      advanceUntilIdle()
+
+      assertFalse(viewModel.isSubmissionInFlight())
+      assertFalse(viewModel.isDraftSaveInProgress())
+      assertTrue(viewModel.tryStartSubmission())
+
+      val stored =
+        parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))
+      assertEquals(1, stored?.entry?.size ?: 0)
+      val savedResponse = stored!!.entry.single().resource as QuestionnaireResponse
+      val savedName =
+        savedResponse.item
+          .first { it.linkId == PATIENT_GIVEN_NAME_LINK_ID }
+          .answer
+          .first()
+          .value
+          .primitiveValue()
+      assertEquals("Second", savedName)
+
+      viewModel.removeSubmittedDraft(
+        submittedResponseId = "QuestionnaireResponse/draft-auto-1",
+        draftResourceId = "draft-auto-1",
+      )
+      advanceUntilIdle()
+
+      val afterSubmit =
+        parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))
+      assertTrue(afterSubmit?.entry.isNullOrEmpty())
+    }
+
+  @Test
+  fun `autosaveDraftForBackground skips untouched form and refuses to overwrite a COMPLETED response`() =
+    runTest(testDispatcher) {
+      // Untouched form (no given name)
+      viewModel.autosaveDraftForBackground(
+        QuestionnaireResponse().apply { id = "empty-draft" },
+      )
+      advanceUntilIdle()
+      assertTrue(getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper).isEmpty())
+
+      // Engine already holds a COMPLETED response under that ID
+      coEvery { fhirEngine.get(ResourceType.QuestionnaireResponse, "done-1") } returns
+        QuestionnaireResponse().apply {
+          id = "done-1"
+          status = QuestionnaireResponse.QuestionnaireResponseStatus.COMPLETED
+        }
+      viewModel.autosaveDraftForBackground(
+        registrationResponse(id = "done-1", givenName = "Asha"),
+      )
+      advanceUntilIdle()
+
+      assertTrue(getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper).isEmpty())
+      coVerify(exactly = 0) { defaultRepository.addOrUpdate(any(), any<QuestionnaireResponse>(), any()) }
+    }
+
+  @Test
+  fun `loadDraftJsonByLogicalId restores autosaved draft JSON after process recreation`() =
+    runTest(testDispatcher) {
+      viewModel.autosaveDraftForBackground(
+        registrationResponse(id = "draft-restore-1", givenName = "Kavita"),
+      )
+      advanceUntilIdle()
+
+      val restoredJson = viewModel.loadDraftJsonByLogicalId("QuestionnaireResponse/draft-restore-1")
+      assertFalse(restoredJson.isNullOrBlank())
+      val parsed = parser.parseResource(restoredJson) as QuestionnaireResponse
+      val givenName =
+        parsed.item
+          .first { it.linkId == PATIENT_GIVEN_NAME_LINK_ID }
+          .answer
+          .first()
+          .value
+          .primitiveValue()
+      assertEquals("Kavita", givenName)
+    }
+
   private fun registrationQuestionnaire() =
     Questionnaire().apply {
       id = "q-reg"

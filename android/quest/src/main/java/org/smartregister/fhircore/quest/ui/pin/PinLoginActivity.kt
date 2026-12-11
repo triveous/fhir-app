@@ -49,7 +49,7 @@ class PinLoginActivity : BaseMultiLanguageActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    if (!pinViewModel.isApplicationConfigurationLoaded()) {
+    if (!pinViewModel.ensureConfigurationLoaded(this)) {
       Timber.w("Application configuration not loaded (process recreated); restarting bootstrap")
       launchActivityWithNoBackStackHistory<AppSettingActivity>()
       return

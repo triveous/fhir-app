@@ -69,8 +69,10 @@ import org.robolectric.shadows.ShadowAlertDialog
 import org.robolectric.shadows.ShadowIntent
 import org.robolectric.shadows.ShadowToast
 import org.smartregister.fhircore.quest.ui.appsetting.AppSettingActivity
+import org.smartregister.fhircore.quest.ui.pin.PinLoginActivity
 import org.smartregister.fhircore.quest.ui.register.patients.GenericActivity
 import org.smartregister.fhircore.quest.ui.register.patients.GenericActivityArg
+import org.smartregister.fhircore.engine.configuration.ConfigType
 import org.smartregister.fhircore.engine.configuration.ConfigurationRegistry
 import org.smartregister.fhircore.engine.configuration.QuestionnaireConfig
 import org.smartregister.fhircore.engine.configuration.app.LocationLogOptions
@@ -79,6 +81,7 @@ import org.smartregister.fhircore.engine.domain.model.ActionParameter
 import org.smartregister.fhircore.engine.domain.model.ActionParameterType
 import org.smartregister.fhircore.engine.domain.model.RuleConfig
 import org.smartregister.fhircore.engine.util.DispatcherProvider
+import org.smartregister.fhircore.engine.util.SecureSharedPreference
 import org.smartregister.fhircore.engine.util.SharedPreferenceKey
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
 import org.smartregister.fhircore.engine.util.extension.decodeResourceFromString
@@ -96,6 +99,7 @@ class QuestionnaireActivityTest : RobolectricTest() {
 
   @Inject lateinit var fhirEngine: FhirEngine
   @Inject lateinit var sharedPreferencesHelper: SharedPreferencesHelper
+  @Inject lateinit var secureSharedPreference: SecureSharedPreference
   private val context: Application = ApplicationProvider.getApplicationContext()
   private lateinit var questionnaireConfig: QuestionnaireConfig
   private lateinit var questionnaireJson: String
@@ -162,6 +166,8 @@ class QuestionnaireActivityTest : RobolectricTest() {
     super.tearDown()
     sharedPreferencesHelper.remove(SharedPreferenceKey.FLW_DISTRICT.name)
     sharedPreferencesHelper.remove(SharedPreferenceKey.FLW_STATE.name)
+    secureSharedPreference.deleteCredentials()
+    secureSharedPreference.deleteSessionPin()
     if (this::questionnaireActivityController.isInitialized) {
       questionnaireActivityController.destroy()
     }
@@ -191,6 +197,61 @@ class QuestionnaireActivityTest : RobolectricTest() {
     val shadowIntent: ShadowIntent = shadowOf(nextIntent)
     Assert.assertEquals(AppSettingActivity::class.java, shadowIntent.intentClass)
     Assert.assertTrue(activity.isFinishing)
+    controller.destroy()
+  }
+
+  @Test
+  fun testQuestionnaireActivityResumesInPlaceWhenLocalConfigReloadsForActiveSession() {
+    val prefs = configurationRegistry.sharedPreferencesHelper
+    every { prefs.read(SharedPreferenceKey.APP_ID.name, null) } returns "app/debug"
+    coEvery {
+      defaultRepository.fhirEngine.get(ResourceType.Questionnaire, any())
+    } returns questionnaire
+    configurationRegistry.configsJsonMap.clear()
+    secureSharedPreference.saveCredentials("flw1", "secret".toCharArray())
+    secureSharedPreference.saveSessionPin("1234".toCharArray())
+
+    val intent =
+      Intent(context, QuestionnaireActivity::class.java)
+        .putExtras(QuestionnaireActivity.intentBundle(questionnaireConfig, emptyList()))
+    val controller = Robolectric.buildActivity(QuestionnaireActivity::class.java, intent)
+    try {
+      val activity = controller.create().get()
+      val nextIntent = shadowOf(activity).nextStartedActivity
+      val startedClassName = nextIntent?.component?.className
+      Assert.assertFalse(
+        "Should not redirect to AppSettingActivity on active-session resume",
+        startedClassName == AppSettingActivity::class.java.name,
+      )
+      Assert.assertFalse(
+        "Should not prompt for PIN on active-session resume",
+        startedClassName == PinLoginActivity::class.java.name,
+      )
+      Assert.assertFalse(activity.isFinishing)
+      Assert.assertTrue(configurationRegistry.configsJsonMap.containsKey(ConfigType.Application.name))
+    } finally {
+      every { prefs.read(SharedPreferenceKey.APP_ID.name, null) } returns null
+      controller.destroy()
+    }
+  }
+
+  @Test
+  fun testOnSaveInstanceStatePreservesOnlyLightweightRecoveryKeys() {
+    coEvery {
+      defaultRepository.fhirEngine.get(ResourceType.Questionnaire, any())
+    } returns questionnaire
+    val draftConfig = questionnaireConfig.copy(saveDraft = true)
+    val intent =
+      Intent(context, QuestionnaireActivity::class.java)
+        .putExtras(QuestionnaireActivity.intentBundle(draftConfig, emptyList()))
+        .putExtra(QuestionnaireActivity.DRAFT_RESOURCE_ID, "QuestionnaireResponse/draft-42")
+    val controller = Robolectric.buildActivity(QuestionnaireActivity::class.java, intent)
+    controller.create()
+    val outState = Bundle().apply { putString("heavy_sdk_key", "big-payload") }
+    controller.saveInstanceState(outState)
+
+    Assert.assertFalse(outState.containsKey("heavy_sdk_key"))
+    Assert.assertEquals("draft-42", outState.getString("savedDraftLogicalId"))
     controller.destroy()
   }
 

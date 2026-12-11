@@ -85,6 +85,12 @@ constructor(
   fun isApplicationConfigurationLoaded(): Boolean =
     configurationRegistry.configsJsonMap.containsKey(ConfigType.Application.name)
 
+  fun ensureConfigurationLoaded(context: Context): Boolean {
+    if (isApplicationConfigurationLoaded()) return true
+    if (secureSharedPreference.retrieveSessionUsername().isNullOrBlank()) return false
+    return configurationRegistry.ensureConfigurationsLoadedBlocking(context, requireNavigation = false)
+  }
+
   fun setPinUiState(setupPin: Boolean = false, context: Context) {
     val username = secureSharedPreference.retrieveSessionUsername()
     if(!username.isNullOrEmpty()){

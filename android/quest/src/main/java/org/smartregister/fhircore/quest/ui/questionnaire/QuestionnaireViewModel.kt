@@ -37,6 +37,7 @@ import com.google.android.fhir.search.search
 import com.google.android.fhir.workflow.FhirOperator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -173,6 +174,17 @@ constructor(
   fun isApplicationConfigurationLoaded(): Boolean =
     configurationRegistry.configsJsonMap.containsKey(ConfigType.Application.name)
 
+  fun ensureConfigurationLoadedForResume(context: Context): Boolean {
+    if (isApplicationConfigurationLoaded()) return true
+    if (secureSharedPreference.retrieveSessionUsername().isNullOrBlank()) return false
+    if (!configurationRegistry.ensureConfigurationsLoadedBlocking(context, requireNavigation = false)) {
+      return false
+    }
+    val pinEnabled =
+      runCatching { applicationConfiguration.loginConfig.enablePin == true }.getOrDefault(false)
+    return secureSharedPreference.hasActiveSessionForResume(pinEnabled)
+  }
+
   var isSuspiciousResult: Boolean = false
   var aiCaseClassId: String? = null
   var submissionIdTypes: List<IdType>? = null
@@ -220,6 +232,12 @@ constructor(
    * long as this holds, otherwise the case and a draft of the same data both end up on the device.
    */
   fun isSubmissionInFlight(): Boolean = sessionOutcome.get() == SessionOutcome.SUBMITTING
+
+  fun isDraftSaveInProgress(): Boolean = sessionOutcome.get() == SessionOutcome.SAVING_DRAFT
+
+  fun markSubmissionInFlightFromRecreation() {
+    sessionOutcome.set(SessionOutcome.SUBMITTING)
+  }
 
   fun allowSubmissionRetry() {
     sessionOutcome.set(SessionOutcome.NONE)
@@ -1233,18 +1251,28 @@ constructor(
           val targetLogicalId = questionnaireResponse.id.extractLogicalIdUuid()
 
           val userName = getUserName()
-          val responses = fhirEngine.search<QuestionnaireResponse> {
-          }.map {
-            it.resource
-          }.filter {
-            (it.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) &&
-                    (it.author?.reference?.toString()?.substringAfter("/") ?: "").equals(userName, false)
-          }
-            .sortedByDescending { it.meta.lastUpdated }
-
-          if (responses.find { it.id?.extractLogicalIdUuid() == targetLogicalId } != null){
-            defaultRepository.addOrUpdate(addMandatoryTags = true, resource = questionnaireResponse)
-            return true
+          val existingEngineResponse =
+            try {
+              fhirEngine.get(ResourceType.QuestionnaireResponse, targetLogicalId) as? QuestionnaireResponse
+            } catch (_: ResourceNotFoundException) {
+              null
+            }
+          if (existingEngineResponse != null) {
+            if (
+              existingEngineResponse.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS &&
+                (existingEngineResponse.author?.reference?.substringAfter("/") ?: "").equals(userName, false)
+            ) {
+              defaultRepository.addOrUpdate(addMandatoryTags = true, resource = questionnaireResponse)
+              return true
+            }
+            if (existingEngineResponse.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
+              Timber.i(
+                "QuestionnaireResponse %s is %s, not INPROGRESS; skipping draft overwrite",
+                targetLogicalId,
+                existingEngineResponse.status,
+              )
+              return false
+            }
           }
           DraftsUtils.upsertDraft(
             sharedPreferencesHelper = sharedPreferencesHelper,
@@ -1256,6 +1284,46 @@ constructor(
           Timber.e(exception, "An error occurred while saveDraftQuestionnaire")
           false
         }
+  }
+
+  /**
+   * Silently persists the current in-progress draft when the Activity stops (e.g. screen lock or
+   * backgrounding), without changing [sessionOutcome] or locking back-press/submission.
+   */
+  fun autosaveDraftForBackground(questionnaireResponse: QuestionnaireResponse) {
+    if (isSubmissionInFlight() || isDraftSaveInProgress()) return
+    viewModelScope.launch(dispatcherProvider.io() + NonCancellable) {
+      try {
+        persistDraft(questionnaireResponse)
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (exception: Exception) {
+        Timber.w(exception, "Failed to autosave draft on background/screen lock")
+      }
+    }
+  }
+
+  /**
+   * Loads the latest saved/autosaved draft JSON by [logicalId] for process-death restoration.
+   * Checks SharedPreferences first, then falls back to an INPROGRESS response in FhirEngine.
+   */
+  suspend fun loadDraftJsonByLogicalId(logicalId: String?): String? {
+    val targetLogicalId = logicalId?.extractLogicalIdUuid()?.takeIf { it.isNotBlank() } ?: return null
+    return withContext(dispatcherProvider.io()) {
+      DraftsUtils.findDraftByLogicalId(sharedPreferencesHelper, parser, targetLogicalId)?.let {
+        return@withContext parser.encodeResourceToString(it)
+      }
+      val engineDraft =
+        try {
+          fhirEngine.get(ResourceType.QuestionnaireResponse, targetLogicalId) as? QuestionnaireResponse
+        } catch (_: ResourceNotFoundException) {
+          null
+        }
+      if (engineDraft?.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
+        return@withContext parser.encodeResourceToString(engineDraft)
+      }
+      null
+    }
   }
 
   /**

@@ -87,6 +87,7 @@ import org.smartregister.fhircore.quest.util.ScreeningTimer
 import timber.log.Timber
 import java.io.Serializable
 import java.util.LinkedList
+import java.util.UUID
 import javax.inject.Inject
 
 private const val FLW_DISTRICT_LINK_ID = "patient-address-district"
@@ -112,6 +113,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
   private var currentQR: QuestionnaireResponse? = null
   private var suspiciousImagesList: List<String> = emptyList()
   private var openedDraftLogicalId: String? = null
+  private var shouldRestoreAutosavedDraft: Boolean = false
 
   private val aiResultLauncher =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -208,7 +210,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
-    if (!viewModel.isApplicationConfigurationLoaded()) {
+    if (!viewModel.ensureConfigurationLoadedForResume(this)) {
       Timber.w("Application configuration not loaded (process recreated); restarting bootstrap")
       launchActivityWithNoBackStackHistory<AppSettingActivity>()
       return
@@ -221,13 +223,15 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     // and no longer honors windowOptOutEdgeToEdgeEnforcement.
     applyWindowInsetListener()
 
+    val restoredDraftId = savedInstanceState?.getString(SAVED_DRAFT_LOGICAL_ID)
+    val restoredScreeningId = savedInstanceState?.getString(SAVED_SCREENING_ID)
+    val restoredSubmissionInFlight =
+      savedInstanceState?.getBoolean(SAVED_SUBMISSION_IN_FLIGHT, false) == true
+
     with(intent) {
       parcelable<QuestionnaireConfig>(QUESTIONNAIRE_CONFIG)?.also { questionnaireConfig = it }
       actionParameters = parcelableArrayList(QUESTIONNAIRE_ACTION_PARAMETERS) ?: arrayListOf()
       questionnaireResponse = getStringExtra(QUESTIONNAIRE_RESPONSE_PREFILL)
-      openedDraftLogicalId =
-        getStringExtra(DRAFT_RESOURCE_ID)?.takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
-          ?: extractResponseLogicalId(questionnaireResponse)
     }
 
     if (!::questionnaireConfig.isInitialized) {
@@ -235,6 +239,28 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
       finish()
       return
     }
+
+    if (viewModel.screeningId == null && !restoredScreeningId.isNullOrBlank()) {
+      viewModel.screeningId = restoredScreeningId
+    }
+    if (restoredSubmissionInFlight) {
+      viewModel.markSubmissionInFlightFromRecreation()
+    }
+
+    openedDraftLogicalId =
+      restoredDraftId?.takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
+        ?: intent.getStringExtra(DRAFT_RESOURCE_ID)?.takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
+        ?: extractResponseLogicalId(questionnaireResponse)
+        ?: if (
+          questionnaireConfig.saveDraft &&
+            !questionnaireConfig.isReadOnly() &&
+            !questionnaireConfig.isEditable()
+        ) {
+          UUID.randomUUID().toString()
+        } else {
+          null
+        }
+    shouldRestoreAutosavedDraft = savedInstanceState != null && !restoredDraftId.isNullOrBlank()
 
     if (viewModel.screeningId == null && isFreshRegistrationQuestionnaire()) {
       viewModel.screeningId = ScreeningTimer.start(DeviceMetrics.batteryPct(this))
@@ -403,6 +429,39 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
   override fun onSaveInstanceState(outState: Bundle) {
     super.onSaveInstanceState(outState)
     outState.clear()
+    openedDraftLogicalId?.let { outState.putString(SAVED_DRAFT_LOGICAL_ID, it) }
+    viewModel.screeningId?.let { outState.putString(SAVED_SCREENING_ID, it) }
+    if (viewModel.isSubmissionInFlight()) {
+      outState.putBoolean(SAVED_SUBMISSION_IN_FLIGHT, true)
+    }
+  }
+
+  override fun onStop() {
+    if (
+      !isFinishing &&
+        ::questionnaireConfig.isInitialized &&
+        questionnaireConfig.saveDraft &&
+        !questionnaireConfig.isReadOnly() &&
+        !questionnaireConfig.isEditable() &&
+        !viewModel.isSubmissionInFlight() &&
+        !viewModel.isDraftSaveInProgress()
+    ) {
+      val draftId = openedDraftLogicalId
+      lifecycleScope.launch {
+        try {
+          val response = retrieveQuestionnaireResponse() ?: return@launch
+          if (draftId != null && response.id.isNullOrBlank()) {
+            response.id = draftId
+          }
+          viewModel.autosaveDraftForBackground(response)
+        } catch (cancellation: CancellationException) {
+          throw cancellation
+        } catch (exception: Exception) {
+          Timber.w(exception, "Failed to collect questionnaire response for background autosave")
+        }
+      }
+    }
+    super.onStop()
   }
 
   /** Applies the toolbar chrome. Safe to call on every creation, including a recreated activity. */
@@ -442,6 +501,12 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
         }
 
         try {
+          if (shouldRestoreAutosavedDraft) {
+            shouldRestoreAutosavedDraft = false
+            viewModel.loadDraftJsonByLogicalId(openedDraftLogicalId)?.let { restoredJson ->
+              questionnaireResponse = restoredJson
+            }
+          }
           val questionnaireFragmentBuilder = buildQuestionnaireFragment(loadedQuestionnaire)
           // Loading the questionnaire suspends, so by now the user may have backgrounded the app and
           // the FragmentManager may have saved its state — commit() throws IllegalStateException in
@@ -1053,6 +1118,9 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     const val QUESTIONNAIRE_RESPONSE_PREFILL = "questionnaireResponsePrefill"
     const val QUESTIONNAIRE_POPULATION_RESOURCES = "questionnairePopulationResources"
     const val DRAFT_RESOURCE_ID = "draftResourceId"
+    private const val SAVED_DRAFT_LOGICAL_ID = "savedDraftLogicalId"
+    private const val SAVED_SCREENING_ID = "savedScreeningId"
+    private const val SAVED_SUBMISSION_IN_FLIGHT = "savedSubmissionInFlight"
 
     fun intentBundle(
       questionnaireConfig: QuestionnaireConfig,

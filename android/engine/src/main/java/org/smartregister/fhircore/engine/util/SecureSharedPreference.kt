@@ -206,6 +206,20 @@ class SecureSharedPreference @Inject constructor(@ApplicationContext val context
   fun retrieveSessionPin() =
     secureSharedPreferences.getString(SharedPreferenceKey.LOGIN_PIN_KEY.name, null)
 
+  /**
+   * True when a practitioner has an active signed-in session and may resume an already-open
+   * screen after OS process death without being bounced back to Login/PIN.
+   *
+   * Explicit logout ([UserSwitchManager.onLogout]) and auth token invalidation
+   * ([TokenAuthenticator]) both delete the session PIN, so when PIN login is enabled a logged-out
+   * user can never bypass authentication.
+   */
+  fun hasActiveSessionForResume(pinEnabled: Boolean): Boolean {
+    if (retrieveSessionUsername().isNullOrBlank()) return false
+    if (pinEnabled && retrieveSessionPin().isNullOrBlank()) return false
+    return true
+  }
+
   fun deleteSessionPin() =
     secureSharedPreferences.edit { remove(SharedPreferenceKey.LOGIN_PIN_KEY.name) }
 

@@ -22,6 +22,8 @@ import org.hl7.fhir.r4.model.QuestionnaireResponse
 import org.smartregister.fhircore.engine.configuration.ConfigType
 import org.smartregister.fhircore.engine.configuration.ConfigurationRegistry
 import org.smartregister.fhircore.engine.configuration.QuestionnaireConfig
+import org.smartregister.fhircore.engine.configuration.app.ApplicationConfiguration
+import org.smartregister.fhircore.engine.util.SecureSharedPreference
 import org.smartregister.fhircore.engine.util.extension.launchActivityWithNoBackStackHistory
 import org.smartregister.fhircore.engine.util.extension.parcelable
 import org.smartregister.fhircore.engine.util.extension.serializable
@@ -69,6 +71,9 @@ class GenericActivity : AppCompatActivity(), QuestionnaireHandler {
     @Inject
     lateinit var configurationRegistry: ConfigurationRegistry
 
+    @Inject
+    lateinit var secureSharedPreference: SecureSharedPreference
+
     override val startForResult =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { activityResult ->
             if (activityResult.resultCode == Activity.RESULT_OK) {
@@ -79,10 +84,7 @@ class GenericActivity : AppCompatActivity(), QuestionnaireHandler {
     @OptIn(ExperimentalMaterialApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (
-            !configurationRegistry.configsJsonMap.containsKey(ConfigType.Application.name) ||
-                !configurationRegistry.configsJsonMap.containsKey(ConfigType.Navigation.name)
-        ) {
+        if (!ensureConfigurationLoadedForResume()) {
             Timber.w("Application configuration not loaded (process recreated); restarting bootstrap")
             launchActivityWithNoBackStackHistory<AppSettingActivity>()
             return
@@ -139,6 +141,23 @@ class GenericActivity : AppCompatActivity(), QuestionnaireHandler {
             v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom)
             insets
         }
+    }
+
+    private fun ensureConfigurationLoadedForResume(): Boolean {
+        if (configurationRegistry.isCoreConfigurationLoaded(requireNavigation = true)) return true
+        if (secureSharedPreference.retrieveSessionUsername().isNullOrBlank()) return false
+        if (!configurationRegistry.ensureConfigurationsLoadedBlocking(this, requireNavigation = true)) {
+            return false
+        }
+        val pinEnabled =
+            runCatching {
+                configurationRegistry
+                    .retrieveConfiguration<ApplicationConfiguration>(ConfigType.Application)
+                    .loginConfig
+                    .enablePin == true
+            }
+                .getOrDefault(false)
+        return secureSharedPreference.hasActiveSessionForResume(pinEnabled)
     }
 
     private fun loadFragment(fragment: Fragment) {

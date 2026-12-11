@@ -163,6 +163,17 @@ constructor(
   fun isNavigationConfigurationLoaded(): Boolean =
     configurationRegistry.configsJsonMap.containsKey(ConfigType.Navigation.name)
 
+  fun ensureConfigurationLoadedForResume(context: Context): Boolean {
+    if (isApplicationConfigurationLoaded() && isNavigationConfigurationLoaded()) return true
+    if (secureSharedPreference.retrieveSessionUsername().isNullOrBlank()) return false
+    if (!configurationRegistry.ensureConfigurationsLoadedBlocking(context, requireNavigation = true)) {
+      return false
+    }
+    val pinEnabled =
+      runCatching { applicationConfiguration.loginConfig.enablePin == true }.getOrDefault(false)
+    return secureSharedPreference.hasActiveSessionForResume(pinEnabled)
+  }
+
   val navigationConfiguration: NavigationConfiguration by lazy {
     configurationRegistry.retrieveConfiguration(ConfigType.Navigation)
   }

@@ -102,4 +102,23 @@ object DraftsUtils {
       return removed
     }
   }
+
+  /**
+   * Returns the saved draft [QuestionnaireResponse] matching [resourceId] by logical ID, or
+   * `null` if no matching draft exists.
+   */
+  fun findDraftByLogicalId(
+    sharedPreferencesHelper: SharedPreferencesHelper,
+    parser: IParser,
+    resourceId: String?,
+  ): QuestionnaireResponse? {
+    val targetLogicalId = resourceId?.extractLogicalIdUuid()?.takeIf { it.isNotBlank() } ?: return null
+    synchronized(this) {
+      val draftResponsesJson = getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper)
+      val allDrafts = parseDraftResponses(parser, draftResponsesJson) ?: return null
+      return allDrafts.entry
+        ?.firstOrNull { it.resource?.id?.extractLogicalIdUuid() == targetLogicalId }
+        ?.resource as? QuestionnaireResponse
+    }
+  }
 }

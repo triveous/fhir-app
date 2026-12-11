@@ -134,7 +134,7 @@ open class AppMainActivity() : BaseMultiLanguageActivity(), QuestionnaireHandler
     // below throws NoSuchElementException, which previously left the user staring at a blank white
     // screen. Detect the missing configuration and restart from the app's entry point, which
     // reloads the configuration (from the local database) before navigating back here.
-    if (!appMainViewModel.isApplicationConfigurationLoaded()) {
+    if (!appMainViewModel.ensureConfigurationLoadedForResume(this)) {
       Timber.w("Application configuration not loaded (process recreated); restarting bootstrap")
       launchActivityWithNoBackStackHistory<AppSettingActivity>()
       return
