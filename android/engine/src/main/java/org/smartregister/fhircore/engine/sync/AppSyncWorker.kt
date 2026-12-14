@@ -62,6 +62,12 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okhttp3.MediaType
+import okio.BufferedSink
+import okio.source
+import java.io.IOException
+import java.io.InputStream
 import org.hl7.fhir.r4.model.Basic
 import org.hl7.fhir.r4.model.DateTimeType
 import org.hl7.fhir.r4.model.DocumentReference
@@ -893,12 +899,21 @@ constructor(
     ): Long {
         Timber.d("Step 2: Uploading file content for ${docReference.logicalId}")
 
-        val bytes = context.contentResolver.openInputStream(fileUri)
-            ?.use { it.buffered().readBytes() }
-            ?: throw IllegalStateException("Failed to read file bytes for document: ${docReference.logicalId}")
-
-        val contentType = docReference.content.firstOrNull()?.attachment?.contentType
-        val body = bytes.toRequestBody(contentType?.toMediaType())
+        val resolver = context.contentResolver
+        val contentType = docReference.content.firstOrNull()?.attachment?.contentType?.toMediaType()
+        // App-owned camera files are immutable after attachment. Reopen on each HTTP retry, with
+        // the same Content-Length as before. An external provider may be a one-shot stream.
+        val length = if (fileUri.authority == "${context.packageName}.fileprovider") {
+            resolver.openAssetFileDescriptor(fileUri, "r")?.use { it.length }
+        } else null
+        val body = if (length != null && length > 0) {
+            ImageUploadBody(contentType, length) { resolver.openInputStream(fileUri) }
+        } else {
+            val bytes = resolver.openInputStream(fileUri)?.use { it.readBytes() }
+                ?: throw IOException("Failed to open file for document: ${docReference.logicalId}")
+            bytes.toRequestBody(contentType)
+        }
+        val byteCount = body.contentLength().toInt()
 
         val startTime = System.currentTimeMillis()
         val response = fhirResourceService.uploadFile(
@@ -915,7 +930,7 @@ constructor(
                 uploadDurationMs = timeTaken,
                 responseCode = response.code(),
                 pendingDocuments = pendingDocuments,
-                bytesUploaded = bytes.size,
+                bytesUploaded = byteCount,
                 errorMessage = response.message(),
             )
             // In memory only, for the same reason as the docStatus in step 3b: persisting this would
@@ -954,7 +969,7 @@ constructor(
             uploadDurationMs = timeTaken,
             responseCode = response.code(),
             pendingDocuments = pendingDocuments,
-            bytesUploaded = bytes.size,
+            bytesUploaded = byteCount,
         )
         Timber.d("Step 2 completed: File content uploaded for ${docReference.logicalId}")
         return timeTaken
@@ -1188,5 +1203,21 @@ constructor(
                 .setOngoing(false)
         }
         notificationManager.notify(NOTIFICATION_ID, notificationBuilder.build())
+    }
+}
+
+/** Streams from the app's FileProvider. A retry must start at byte zero and close its own stream. */
+internal class ImageUploadBody(
+    private val type: MediaType?,
+    private val length: Long,
+    private val open: () -> InputStream?,
+) : RequestBody() {
+    override fun contentType() = type
+    override fun contentLength() = length
+
+    override fun writeTo(sink: BufferedSink) {
+        val stream = open() ?: throw IOException("Cannot open image for upload")
+        val written = stream.source().use { sink.writeAll(it) }
+        if (written != length) throw IOException("Image length changed during upload")
     }
 }

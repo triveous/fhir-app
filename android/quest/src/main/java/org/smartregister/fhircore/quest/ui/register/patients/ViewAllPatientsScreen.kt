@@ -50,7 +50,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -186,15 +185,6 @@ fun ViewAllPatientsScreen(
                 val caseSyncStatus by viewModel.caseSyncStatusStateFlow.collectAsState()
                 val savedRes by viewModel.allSavedDraftResponse.collectAsState()
                 val isFetching by viewModel.isFetching.collectAsState()
-
-                // Unlike the compact home register (which only ever checks a handful of visible
-                // cards), this screen lists every case, so every row needs an accurate badge.
-                LaunchedEffect(allPatientSummaries) {
-                    viewModel.refreshCaseSyncStatusForIds(
-                        patientIds = allPatientSummaries.map { it.logicalId },
-                        limit = allPatientSummaries.size,
-                    )
-                }
 
                 Column(
                     modifier = modifier

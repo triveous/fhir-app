@@ -157,28 +157,37 @@ fun List<Questionnaire.QuestionnaireItemComponent>.prePopulateInitialValues(
   interpolationPrefix: String,
   prePopulationParams: List<ActionParameter>,
 ) {
+  // Preserve the first usable value for each link, including repeated items in nested groups.
+  val byLinkId = mutableMapOf<String?, ActionParameter>()
+  prePopulationParams.forEach { param ->
+    if (param.value.isNotEmpty() && !param.value.contains(interpolationPrefix)) {
+      byLinkId.putIfAbsent(param.linkId, param)
+    }
+  }
+  if (byLinkId.isNotEmpty()) applyInitialValues(byLinkId)
+}
+
+private fun List<Questionnaire.QuestionnaireItemComponent>.applyInitialValues(
+  byLinkId: Map<String?, ActionParameter>,
+) {
   forEach { item ->
-    prePopulationParams
-      .firstOrNull {
-        it.linkId == item.linkId && it.value.isNotEmpty() && !it.value.contains(interpolationPrefix)
+    byLinkId[item.linkId]?.let { actionParam ->
+      /**
+       * Removes the initialExpression when the same linkId will be populated by config
+       * pre-populate.
+       */
+      if (item.hasExtension(EXTENSION_INITIAL_EXPRESSION_URL)) {
+        item.removeExtension(EXTENSION_INITIAL_EXPRESSION_URL)
       }
-      ?.let { actionParam ->
-        /**
-         * Removes the initialExpression when the same linkId will be populated by config
-         * pre-populate.
-         */
-        if (item.hasExtension(EXTENSION_INITIAL_EXPRESSION_URL)) {
-          item.removeExtension(EXTENSION_INITIAL_EXPRESSION_URL)
-        }
-        item.initial =
-          arrayListOf(
-            Questionnaire.QuestionnaireItemInitialComponent().apply {
-              value = actionParam.dataType?.let { actionParam.value.castToType(it) }
-            },
-          )
-      }
-    if (item.item.isNotEmpty()) {
-      item.item.prePopulateInitialValues(interpolationPrefix, prePopulationParams)
+      item.initial =
+        arrayListOf(
+          Questionnaire.QuestionnaireItemInitialComponent().apply {
+            value = actionParam.dataType?.let { actionParam.value.castToType(it) }
+          },
+        )
+    }
+    if (item.hasItem()) {
+      item.item.applyInitialValues(byLinkId)
     }
   }
 }

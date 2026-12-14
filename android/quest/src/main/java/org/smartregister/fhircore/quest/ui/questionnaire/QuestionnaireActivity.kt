@@ -28,6 +28,7 @@ import android.view.View
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.activity.viewModels
 import androidx.core.os.bundleOf
 import androidx.fragment.app.commit
@@ -40,6 +41,8 @@ import com.google.android.gms.location.LocationServices
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import ca.uhn.fhir.context.FhirContext
 import org.hl7.fhir.r4.model.BooleanType
 import org.json.JSONObject
 import org.smartregister.fhircore.engine.util.extension.extractLogicalIdUuid
@@ -270,6 +273,14 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     if (!questionnaireConfig.isReadOnly()) {
       // Ensure `.pt` assets are extracted to disk while the form is filled (0 MB native RAM).
       lifecycleScope.launch(dispatcherProvider.io()) {
+        // Initialise the provider while the user fills out demographics. No camera is opened
+        // and permission is still requested only by the camera dialog.
+        if (isFreshRegistrationQuestionnaire() &&
+          checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+          runCatching { ProcessCameraProvider.getInstance(applicationContext) }
+            .onFailure { Timber.w(it, "Camera provider warm-up failed") }
+        }
         pyTorchModelPrewarmer.prewarmIfPyTorchSelected()
       }
     }
@@ -494,7 +505,11 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
       if (supportFragmentManager.findFragmentByTag(QUESTIONNAIRE_FRAGMENT_TAG) == null) {
         viewModel.setProgressState(QuestionnaireProgressState.QuestionnaireLaunch(true))
 
-        questionnaire = viewModel.retrieveQuestionnaire(questionnaireConfig, actionParameters,sharedPreferencesHelper.getLanguageCode())
+        questionnaire = withContext(dispatcherProvider.io()) {
+          viewModel.retrieveQuestionnaire(
+            questionnaireConfig, actionParameters, sharedPreferencesHelper.getLanguageCode(),
+          )
+        }
 
         val loadedQuestionnaire = questionnaire
         if (loadedQuestionnaire == null) {
@@ -553,11 +568,16 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     // Pre-fill the District/State fields from the logged-in FLW's stored location. This overwrites
     // the questionnaire's hardcoded `initial` defaults so a fresh form opens with the FLW values.
     // Edit/draft flows supply a saved QuestionnaireResponse which still correctly overrides these.
-    applyFlwLocationInitialValues(questionnaire)
+    val formJson = withContext(dispatcherProvider.default()) {
+      applyFlwLocationInitialValues(questionnaire)
+      // This freshly loaded form is still private to this launch. Encode it directly before
+      // handing it to the SDK, without deep-copying every item and translation on the UI thread.
+      FhirContext.forR4Cached().newJsonParser().encodeResourceToString(questionnaire)
+    }
 
     val questionnaireFragmentBuilder =
       QuestionnaireFragment.builder()
-        .setQuestionnaire(questionnaire.json())
+        .setQuestionnaire(formJson)
         .showReviewPageBeforeSubmit(true)
         .setCustomQuestionnaireItemViewHolderFactoryMatchersProvider(
           OPENSRP_ITEM_VIEWHOLDER_FACTORY_MATCHERS_PROVIDER,
@@ -592,11 +612,12 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
         }
 
       if (launchContextResources.isNotEmpty()) {
-        questionnaireFragmentBuilder.setQuestionnaireLaunchContextMap(
+        val contextMap = withContext(dispatcherProvider.default()) {
           launchContextResources.associate {
-            Pair(it.resourceType.name.lowercase(), it.encodeResourceToString())
-          },
-        )
+            it.resourceType.name.lowercase() to it.encodeResourceToString()
+          }
+        }
+        questionnaireFragmentBuilder.setQuestionnaireLaunchContextMap(contextMap)
       }
 
       // Populate questionnaire with latest QuestionnaireResponse
@@ -616,7 +637,9 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
           }
 
         if (viewModel.validateQuestionnaireResponse(questionnaire, questionnaireResponse, this)) {
-          questionnaireFragmentBuilder.setQuestionnaireResponse(questionnaireResponse.json())
+          questionnaireFragmentBuilder.setQuestionnaireResponse(
+            withContext(dispatcherProvider.default()) { questionnaireResponse.encodeResourceToString() },
+          )
         } else {
           showToast(getString(R.string.error_populating_questionnaire))
         }
@@ -624,8 +647,6 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     }
     return questionnaireFragmentBuilder
   }
-
-  private fun Resource.json(): String = this.encodeResourceToString()
 
   /**
    * Pre-fills the District/State questionnaire items with the FLW's location stored at login (from

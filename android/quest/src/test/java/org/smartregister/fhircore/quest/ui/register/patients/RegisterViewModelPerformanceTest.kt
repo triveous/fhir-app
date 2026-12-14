@@ -312,6 +312,72 @@ class RegisterViewModelPerformanceTest {
     }
 
   @Test
+  fun homeCountsUseOneReadPerQueueEvenWhenThereAreNoRecentPatients() =
+    runTest(testDispatcher) {
+      val queries = mutableListOf<ResourceType>()
+      coEvery { fhirEngine.count(any()) } returns 0L
+      coEvery { fhirEngine.getUnsyncedLocalChanges() } returns listOf(
+        localChange("Patient", "p", """{"resourceType":"Patient","id":"p","name":[{"given":["Test"]}]}"""),
+      )
+      coEvery { fhirEngine.search<org.hl7.fhir.r4.model.Resource>(any()) } coAnswers {
+        val type = firstArg<Search>().type
+        queries.add(type)
+        if (type == ResourceType.DocumentReference) {
+          listOf("DRAFT", "SUBMITTED").map {
+            SearchResult(
+              resource = DocumentReference().apply { id = it; description = it },
+              included = null,
+              revIncluded = null,
+            )
+          }
+        } else emptyList()
+      }
+      val vm = createViewModel()
+      vm.loadHomePatients()
+      advanceUntilIdle()
+      coVerify(exactly = 1) { fhirEngine.getUnsyncedLocalChanges() }
+      assertEquals(1, queries.count { it == ResourceType.DocumentReference })
+      assertEquals(1, vm.allUnSyncedImages.value)
+      assertEquals(listOf("p"), vm.allUnSyncedStateFlow.value.map { it.id })
+    }
+
+  @Test
+  fun fullRegisterBatchesResponsesAndKeepsPendingCasesAcrossBatchBoundaries() =
+    runTest(testDispatcher) {
+      val ids = (1..45).map { "p-$it" }
+      coEvery { fhirEngine.getUnsyncedLocalChanges() } returns
+        listOf(localChange("QuestionnaireResponse", "pending", "{}"))
+      var batches = 0
+      coEvery { fhirEngine.search<org.hl7.fhir.r4.model.Resource>(any()) } coAnswers {
+        val query = firstArg<Search>()
+        if (query.type == ResourceType.QuestionnaireResponse) {
+          assertEquals(com.google.android.fhir.search.Operation.OR, query.operation)
+          val response = QuestionnaireResponse().apply {
+            id = if (batches == 1) "pending" else "clean"
+            subject = org.hl7.fhir.r4.model.Reference("Patient/" + ids[batches * 20])
+          }
+          batches++
+          listOf(SearchResult(resource = response, included = null, revIncluded = null))
+        } else emptyList()
+      }
+      val vm = createViewModel()
+      vm.refreshCaseSyncStatusForIds(ids, ids.size)
+      advanceUntilIdle()
+      assertEquals(3, batches)
+      assertEquals(ids.associateWith { it != "p-21" }, vm.caseSyncStatusStateFlow.value)
+    }
+
+  @Test
+  fun unreadablePendingQueueDoesNotMarkACaseSynced() =
+    runTest(testDispatcher) {
+      coEvery { fhirEngine.getUnsyncedLocalChanges() } throws IllegalStateException("offline DB")
+      val vm = createViewModel()
+      vm.refreshCaseSyncStatusForIds(listOf("p"))
+      advanceUntilIdle()
+      assertEquals(mapOf("p" to false), vm.caseSyncStatusStateFlow.value)
+    }
+
+  @Test
   fun `getAllPatients populates sorted PatientSummary list without retaining HAPI Patient list`() =
     runTest(testDispatcher) {
       val patients =

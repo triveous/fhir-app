@@ -37,6 +37,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.logging.HttpLoggingInterceptor
+import org.smartregister.fhircore.engine.sync.ImageUploadBody
 import org.smartregister.fhircore.engine.BuildConfig
 import org.smartregister.fhircore.engine.OpenSrpApplication
 import org.smartregister.fhircore.engine.R
@@ -266,7 +267,7 @@ class NetworkModule {
   }
 
   private fun createLoggingInterceptor(): Interceptor {
-    return HttpLoggingInterceptor().apply {
+    val logger = HttpLoggingInterceptor().apply {
       level = if (BuildConfig.DEBUG) {
         HttpLoggingInterceptor.Level.BODY
       } else {
@@ -274,6 +275,11 @@ class NetworkModule {
       }
       redactHeader(AUTHORIZATION)
       redactHeader(COOKIE)
+    }
+    // BODY logging buffers the entire request before sending it, defeating streamed uploads.
+    return Interceptor { chain ->
+      if (chain.request().body is ImageUploadBody) chain.proceed(chain.request())
+      else logger.intercept(chain)
     }
   }
 

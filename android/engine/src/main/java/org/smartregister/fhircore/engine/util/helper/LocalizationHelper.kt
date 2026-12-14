@@ -32,13 +32,14 @@ class LocalizationHelper(val configurationRegistry: ConfigurationRegistry) {
    * @return String of the interpolated template string
    */
   fun parseTemplate(bundleName: String, locale: Locale, template: String): String {
+    if ("{{" !in template) return template
     return try {
       val bundle =
         configurationRegistry.retrieveResourceBundleConfiguration(
           getLocaleSpecificFileName(bundleName, locale),
         ) ?: ResourceBundle.getBundle(bundleName, locale)
       val lookup = mutableMapOf<String, Any>()
-      bundle.keys.toList().forEach { lookup[it] = bundle.getObject(it) }
+      bundle.keys.iterator().forEach { lookup[it] = bundle.getObject(it) }
       template.interpolate(lookup, "{{", "}}")
     } catch (exception: MissingResourceException) {
       template

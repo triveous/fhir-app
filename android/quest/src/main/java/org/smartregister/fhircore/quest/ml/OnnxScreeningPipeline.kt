@@ -106,23 +106,15 @@ class OnnxScreeningPipeline @Inject constructor(private val engine: OnnxInferenc
               .also(cleanup::add)
         }
 
+      // Both resize paths return independent Mats. Release the full-resolution image before ORT.
+      cleanup.remove(original)
+      original.release()
       ScreeningTimer.markStep(screeningId, "ai_inference_started")
       val members = model.activeMembers(active.rule)
       val run = engine.run(model, members, OpenCVUtils.toBgrBytes(modelInput))
       val classification =
         ScreeningOutputInterpreter.interpret(model, active.rule, active.ruleSource, run.memberOutputs)
       // One session run per member; each member reports the whole run's time, as before.
-      classification.captureInferenceEvents(
-        screeningId = screeningId,
-        modelVersion = model.telemetryVersion,
-        memberTimesMs = null,
-        combinedTimeMs = run.inferenceTimeMs,
-        extraProps =
-          mapOf(
-            PostHogAnalytics.Props.EXECUTION_PROVIDER to run.executionProvider.telemetryName,
-            PostHogAnalytics.Props.MODEL_OUTPUT_COUNT to run.values.size,
-          ),
-      )
       ScreeningTimer.markStep(screeningId, "ai_inference_completed")
 
       Timber.d(
@@ -131,7 +123,19 @@ class OnnxScreeningPipeline @Inject constructor(private val engine: OnnxInferenc
         run.values.contentToString(),
         classification.finalClass.id,
       )
-      Result(classification.toResultMap(), qualityProps, run.inferenceTimeMs)
+      Result(classification.toResultMap(), qualityProps, run.inferenceTimeMs) {
+        classification.captureInferenceEvents(
+          screeningId = screeningId,
+          modelVersion = model.telemetryVersion,
+          memberTimesMs = null,
+          combinedTimeMs = run.inferenceTimeMs,
+          extraProps =
+            mapOf(
+              PostHogAnalytics.Props.EXECUTION_PROVIDER to run.executionProvider.telemetryName,
+              PostHogAnalytics.Props.MODEL_OUTPUT_COUNT to run.values.size,
+            ),
+        )
+      }
     } catch (e: Exception) {
       Timber.e(e, "ONNX image processing failed")
       PostHogAnalytics.captureError(ERROR_SOURCE, "Image processing failed: ${e.message}")
@@ -146,6 +150,7 @@ class OnnxScreeningPipeline @Inject constructor(private val engine: OnnxInferenc
     val resultMap: Map<String, Any>,
     val qualityProps: Map<String, Any>,
     val inferenceTimeMs: Long,
+    val reportInference: () -> Unit = {},
   )
 
   private companion object {

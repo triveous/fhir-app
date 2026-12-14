@@ -16,7 +16,11 @@
 
 package org.smartregister.fhircore.quest
 
+import android.content.ComponentCallbacks2
 import android.database.CursorWindow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.hilt.work.HiltWorkerFactory
@@ -34,7 +38,9 @@ import org.smartregister.fhircore.engine.OpenSrpApplication
 import org.smartregister.fhircore.engine.data.remote.fhir.resource.ReferenceUrlResolver
 import org.smartregister.fhircore.engine.di.BaseUrlsHolder
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
+import org.smartregister.fhircore.quest.camerax.PendingCaptureStore
 import org.smartregister.fhircore.quest.data.QuestXFhirQueryResolver
+import org.smartregister.fhircore.quest.ml.OnnxInferenceEngine
 import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireItemViewHolderFactoryMatchersProviderFactoryImpl
 import org.smartregister.fhircore.quest.util.PostHogAnalytics
 import timber.log.Timber
@@ -49,6 +55,8 @@ class QuestApplication : OpenSrpApplication(), DataCaptureConfig.Provider, Confi
     fun workerFactory(): HiltWorkerFactory
   }
 
+  @Inject lateinit var pendingCaptures: PendingCaptureStore
+  @Inject lateinit var onnxInferenceEngine: OnnxInferenceEngine
   @Inject lateinit var referenceUrlResolver: ReferenceUrlResolver
 
   @Inject lateinit var xFhirQueryResolver: QuestXFhirQueryResolver
@@ -66,6 +74,9 @@ class QuestApplication : OpenSrpApplication(), DataCaptureConfig.Provider, Confi
     }
 
     initPostHog()
+    if (::pendingCaptures.isInitialized) {
+      CoroutineScope(Dispatchers.IO).launch { pendingCaptures.prepare() }
+    }
 
     // TODO Fix this workaround for cursor size issue. Currently size set to 10 MB
     try {
@@ -76,6 +87,13 @@ class QuestApplication : OpenSrpApplication(), DataCaptureConfig.Provider, Confi
       }
     } catch (e: Exception) {
       Timber.e(e)
+    }
+  }
+
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND && ::onnxInferenceEngine.isInitialized) {
+      CoroutineScope(Dispatchers.IO).launch { onnxInferenceEngine.releaseSessions() }
     }
   }
 

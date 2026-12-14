@@ -110,4 +110,19 @@ class SyncListenerManagerTest : RobolectricTest() {
     }
     Assert.assertTrue(syncListenerManager.onSyncListeners.isEmpty())
   }
+
+  @Test
+  fun repeatedRegistrationsReleaseTheirObserverOnStop() {
+    activityController.create().start().resume()
+    val lifecycle = hiltActivityForTest.lifecycle as androidx.lifecycle.LifecycleRegistry
+    repeat(8) {
+      val before = lifecycle.observerCount
+      syncListenerManager.registerSyncListener(hiltActivityForTest, lifecycle)
+      Assert.assertEquals(before + 1, lifecycle.observerCount)
+      activityController.pause().stop()
+      Assert.assertTrue(syncListenerManager.onSyncListeners.isEmpty())
+      Assert.assertTrue(lifecycle.observerCount <= before)
+      activityController.restart().start().resume()
+    }
+  }
 }

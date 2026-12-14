@@ -61,8 +61,8 @@ constructor(
   /**
    * Register [OnSyncListener] for [SyncJobStatus]. Typically the [OnSyncListener] will be
    * implemented in a [Lifecycle](an Activity/Fragment). This function ensures the [OnSyncListener]
-   * is removed for the [_onSyncListeners] list when the [Lifecycle] changes to
-   * [Lifecycle.State.DESTROYED]
+   * is removed from [_onSyncListeners] when the [Lifecycle] stops. The observer removes itself so
+   * the next registration does not stack callbacks.
    */
   fun registerSyncListener(onSyncListener: OnSyncListener, lifecycle: Lifecycle) {
     _onSyncListeners.removeIf { it.get() == null }
@@ -76,7 +76,7 @@ constructor(
     lifecycle.addObserver(
       object : DefaultLifecycleObserver {
         override fun onStop(owner: LifecycleOwner) {
-          super.onStop(owner)
+          owner.lifecycle.removeObserver(this)
           deregisterSyncListener(onSyncListener)
         }
       },

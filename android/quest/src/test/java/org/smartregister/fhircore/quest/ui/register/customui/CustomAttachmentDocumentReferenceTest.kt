@@ -74,6 +74,16 @@ class CustomAttachmentDocumentReferenceTest {
   // ── extractDocumentReferenceId ───────────────────────────────────────────────────────────────
 
   @Test
+  fun attachmentSizeCheckStopsReadingOnceTheLimitIsExceeded() {
+    val bytes = ByteArray(256 * 1024)
+    val stream = bytes.inputStream()
+    assertTrue(stream.exceedsLimit(16384.toBigDecimal()))
+    assertTrue(stream.available() > 0)
+    assertTrue(!bytes.inputStream().exceedsLimit(bytes.size.toBigDecimal()))
+    assertTrue(bytes.inputStream().exceedsLimit((bytes.size - 1).toBigDecimal()))
+  }
+
+  @Test
   fun `the document id is extracted from a binary-access-read url`() {
     assertEquals(docId, extractDocumentReferenceId(binaryUrl))
   }

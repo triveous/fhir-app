@@ -54,10 +54,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.bumptech.glide.Glide.with
+import com.bumptech.glide.load.DecodeFormat
 import com.bumptech.glide.load.engine.DiskCacheStrategy
 import com.bumptech.glide.signature.ObjectKey
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -80,7 +84,6 @@ import kotlin.collections.get
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import androidx.core.view.isVisible
-import com.google.android.fhir.FhirEngine
 import dagger.hilt.android.AndroidEntryPoint
 import org.opencv.android.Utils
 import org.opencv.core.Mat
@@ -104,7 +107,7 @@ import javax.inject.Inject
 class CameraxLauncherFragment : DialogFragment() {
 
     @Inject
-    lateinit var fhirEngine: FhirEngine
+    lateinit var pendingCaptures: PendingCaptureStore
 
     @Inject
     lateinit var featureFlagUtil: FeatureFlagUtil
@@ -175,6 +178,8 @@ class CameraxLauncherFragment : DialogFragment() {
     // Init runs concurrently with photo capture (ONNX warm-up or PyTorch disk extraction);
     // onPhotoSelected awaits this before running inference.
     private var initModelJob: Job? = null
+    private val previewAnalysis = PreviewAnalysis<ImageProcessingResult?>()
+    private var appliedTorch: Boolean? = null
     // Retained for the frozen AI pipeline below (ScreeningTimer.markStep + model analytics props).
     // The camera UI state machine keeps its own copy in CameraxLauncherViewModel.
     private var screeningId: String? = null
@@ -185,7 +190,6 @@ class CameraxLauncherFragment : DialogFragment() {
     // Key ("path#previewVersion") currently shown in the captured-photo preview, so render() only
     // (re)loads the image when the file or its manual-rotation version changes.
     private var lastPreviewKey: String? = null
-    private lateinit var appFilesDir: File
     private var photoDelivered: Boolean = false
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -211,7 +215,6 @@ class CameraxLauncherFragment : DialogFragment() {
         super.onCreate(savedInstanceState)
         //setStyle(STYLE_NO_FRAME, android.R.style.Theme_Holo_Light)
         setStyle(DialogFragment.STYLE_NORMAL, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        appFilesDir = requireContext().applicationContext.filesDir
         screeningId = arguments?.getString(ARG_SCREENING_ID)
         cameraxViewModel.setScreeningId(screeningId)
         // Warm up the camera provider now (its first initialization is the cold-start cost) so the
@@ -268,14 +271,14 @@ class CameraxLauncherFragment : DialogFragment() {
         // Pre-load the system shutter sound so it plays without latency on the first capture.
         shutterSound = MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
 
-        selectButton.setSafeOnClickListener(interval = 6000) {
+        selectButton.setOnClickListener {
             // Ignore the tap if a submit or in-place rotation is already running, so AI inference
             // can't run twice or read a file mid-rotation.
             val currentState = cameraxViewModel.uiState.value
-            if (currentState.isProcessing || currentState.isRotating) return@setSafeOnClickListener
+            if (currentState.isProcessing || currentState.isRotating) return@setOnClickListener
             val path = currentState.capturedFilePath
-            if (path.isNullOrEmpty()) return@setSafeOnClickListener
-            lifecycleScope.launch {
+            if (path.isNullOrEmpty()) return@setOnClickListener
+            viewLifecycleOwner.lifecycleScope.launch {
                 onPhotoSelected(path)
             }
         }
@@ -324,7 +327,10 @@ class CameraxLauncherFragment : DialogFragment() {
         }
 
         retakeButton.setOnClickListener {
-            if (cameraxViewModel.uiState.value.isRotating) return@setOnClickListener
+            val state = cameraxViewModel.uiState.value
+            if (state.isRotating || state.isProcessing) return@setOnClickListener
+            previewAnalysis.discard()
+            with(this).clear(previewImage)
             val discardedPath = cameraxViewModel.uiState.value.capturedFilePath
             // onRetake() flips back to capture mode (shutter stays disabled until the camera
             // rebinds, which avoids reopening the retake race) and bumps the retake counter.
@@ -359,11 +365,16 @@ class CameraxLauncherFragment : DialogFragment() {
             }
         }
 
-        checkPermissionAndStartCamera()
+        if (cameraxViewModel.uiState.value.mode == CameraMode.CAPTURE) {
+            checkPermissionAndStartCamera()
+        }
 
-        initModelJob = lifecycleScope.launch {
+        aiSelection = null
+        initModelJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             if (isAiInferenceEnabled()) {
-                val selection = aiModelSelector.forScreening(screeningId).also { aiSelection = it }
+                val selection = aiModelSelector.forScreening(screeningId)
+                ensureActive()
+                aiSelection = selection
                 val active = (selection as? AiModelSelection.Ready)?.active ?: return@launch
                 if (onnxScreeningPipeline.canRun(active.model)) {
                     onnxScreeningPipeline.warmUp(active.model)
@@ -389,6 +400,7 @@ class CameraxLauncherFragment : DialogFragment() {
         // Guarded by lastPreviewKey so it only decodes when the photo or its rotation version
         // actually changes — not on every state emission.
         if (inCaptureMode) {
+            previewImage.onNextImageReady = null
             lastPreviewKey = null
         } else {
             tiltHintTv.visibility = View.GONE
@@ -396,6 +408,15 @@ class CameraxLauncherFragment : DialogFragment() {
             val previewKey = path?.let { "$it#${state.previewVersion}" }
             if (!path.isNullOrEmpty() && previewKey != lastPreviewKey) {
                 lastPreviewKey = previewKey
+                // Give the review decode priority. Running both decoders together delays the
+                // preview and can put two full-resolution images in memory simultaneously.
+                previewImage.onNextImageReady = {
+                    val latest = cameraxViewModel.uiState.value
+                    if (latest.mode == CameraMode.PREVIEW && latest.capturedFilePath == path &&
+                        latest.previewVersion == state.previewVersion && !latest.isRotating &&
+                        !latest.isProcessing
+                    ) startPreviewAnalysis(latest, path)
+                }
                 showCapturedPreview(File(path), state.previewVersion)
             }
         }
@@ -417,12 +438,23 @@ class CameraxLauncherFragment : DialogFragment() {
         renderZoomLevels(state)
         if (inCaptureMode) applyZoomRatio(state.zoomRatio)
 
-        val flashDrawable =
-            context?.getDrawable(if (state.flashOn) R.drawable.flash_on else R.drawable.flash_off)
-        flashButton.setImageDrawable(flashDrawable)
-        if (::cameraControl.isInitialized) {
+        flashButton.setImageResource(if (state.flashOn) R.drawable.flash_on else R.drawable.flash_off)
+        if (boundImageCapture != null && appliedTorch != state.flashOn) {
+            appliedTorch = state.flashOn
             cameraControl.enableTorch(state.flashOn)
         }
+    }
+
+    private fun startPreviewAnalysis(state: CameraUiState, path: String) {
+        // The canonical file is final at this point. Use the same inference path as submit.
+        // The review job owns no UI and its result is only published if this revision is accepted.
+        val initialization = initModelJob
+        val work = viewLifecycleOwner.lifecycleScope.async(Dispatchers.Default) {
+            initialization?.join()
+            ensureActive()
+            processCapturedImage(path, runAiInference = aiSelection != null, job = coroutineContext[Job])
+        }
+        previewAnalysis.start(state, work)
     }
 
     /**
@@ -469,31 +501,37 @@ class CameraxLauncherFragment : DialogFragment() {
      * Falls back to a default-sized load if the bounded decode runs out of memory.
      */
     private fun showCapturedPreview(file: File, previewVersion: Int) {
-        val ctx = context ?: return
         val cacheKey = ObjectKey("${file.absolutePath}#$previewVersion")
-        with(ctx)
+        with(this)
             .load(file)
             .signature(cacheKey)
             .diskCacheStrategy(DiskCacheStrategy.NONE)
             .skipMemoryCache(true)
+            .format(DecodeFormat.PREFER_RGB_565)
             .fitCenter()
             .override(PREVIEW_MAX_DIMENSION_PX)
             .error(
-                with(ctx)
+                with(this)
                     .load(file)
                     .signature(cacheKey)
                     .diskCacheStrategy(DiskCacheStrategy.NONE)
                     .skipMemoryCache(true)
+                    .format(DecodeFormat.PREFER_RGB_565)
             )
             .into(previewImage)
     }
 
     override fun onDestroyView() {
+        previewAnalysis.discard()
+        boundImageCapture = null
+        shutterSound?.release()
+        shutterSound = null
         if (::focusRing.isInitialized) {
             focusRing.removeCallbacks(hideFocusRingRunnable)
             focusRing.animate().cancel()
         }
         if (::previewImage.isInitialized) {
+            previewImage.onNextImageReady = null
             runCatching { with(this).clear(previewImage) }
         }
         lastPreviewKey = null
@@ -535,6 +573,7 @@ class CameraxLauncherFragment : DialogFragment() {
 
     /** Rotates the previewed canonical JPEG 90° clockwise on IO and reloads the preview. */
     private suspend fun rotateCapturedPhoto(absolutePath: String) {
+        previewAnalysis.discard()
         cameraxViewModel.onRotateStarted()
         val rotated =
             try {
@@ -722,12 +761,13 @@ class CameraxLauncherFragment : DialogFragment() {
         cameraProviderFuture = ProcessCameraProvider.getInstance(requireContext())
         cameraExecutor = Executors.newSingleThreadExecutor()
 
+        val owner = viewLifecycleOwner
         cameraProviderFuture.addListener({
             // The provider future resolves asynchronously. By the time it fires the user may have
             // closed the dialog or backgrounded the app, so binding to a destroyed lifecycle or
             // touching detached views would throw. Bail out cleanly, and wrap the rest so a
             // provider/bind failure can never crash the process on the main executor.
-            if (!isAdded || view == null) return@addListener
+            if (!isAdded || view == null || owner !== viewLifecycleOwner) return@addListener
             try {
                 val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
 
@@ -757,7 +797,7 @@ class CameraxLauncherFragment : DialogFragment() {
 
                 cameraProvider.unbindAll()
                 val camera =
-                    cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageCapture)
+                    cameraProvider.bindToLifecycle(owner, cameraSelector, preview, imageCapture)
 
                 cameraControl = camera.cameraControl
                 cameraInfo = camera.cameraInfo
@@ -768,6 +808,7 @@ class CameraxLauncherFragment : DialogFragment() {
                 // New camera session: offer only the fixed levels this camera can reach, then
                 // (re)apply the selected level (1x for a new photo, the same level on a retake).
                 // If the zoom range isn't reported yet, keep all three levels on offer.
+                appliedTorch = null
                 appliedZoomRatio = null
                 cameraInfo.zoomState.value?.let {
                     cameraxViewModel.onZoomRangeAvailable(it.maxZoomRatio)
@@ -790,7 +831,7 @@ class CameraxLauncherFragment : DialogFragment() {
         // flash fire in onImageSaved() once exposure actually completes so subjects hold still.
         animateShutterPress()
         try {
-            val file = File.createTempFile("IMG_", ".jpeg", requireContext().filesDir)
+            val file = pendingCaptures.create()
             val outputOptions = ImageCapture.OutputFileOptions.Builder(file).build()
             val captureReading =
                 (orientationMonitor?.latestReading ?: OrientationReading()).snappedForCapture()
@@ -804,6 +845,15 @@ class CameraxLauncherFragment : DialogFragment() {
                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                         cameraControl.enableTorch(false)
                         playCaptureCompletedFeedback()
+                        // Release the live stream while the background thread canonicalizes the
+                        // file. Do not hold camera buffers throughout the full-resolution rewrite.
+                        lifecycleScope.launch {
+                            if (boundImageCapture === imageCapture) {
+                                boundImageCapture = null
+                                runCatching { cameraProviderFuture.get().unbindAll() }
+                                    .onFailure { Timber.w(it, "Error unbinding camera") }
+                            }
+                        }
                         // Canonicalize + level any residual roll tilt + center-crop 4:3 -> 1:1 on
                         // cameraExecutor BEFORE preview / AI / attach so every consumer (3-class
                         // app, 3-class server, binary app, review UI, doctor web viewer) sees the
@@ -831,18 +881,6 @@ class CameraxLauncherFragment : DialogFragment() {
                             )
                         lifecycleScope.launch {
                             if (!isAdded) return@launch
-                            try {
-                                if (::cameraProviderFuture.isInitialized) {
-                                    cameraProviderFuture.get().unbindAll()
-                                }
-                            } catch (e: Exception) {
-                                Timber.e(e, "Error unbinding camera")
-                            }
-                            // Camera is unbound while the captured photo is previewed; clear the
-                            // bound reference so a stray shutter tap can't fire on the now-invalid
-                            // use case. The switch to preview mode (shutter off, torch off, layout
-                            // swap, capture timing) is driven by onCaptureSaved() -> render().
-                            boundImageCapture = null
                             // The captured photo is loaded into the preview by render() once the
                             // state flips to PREVIEW (see showCapturedPreview). Driving it from
                             // state means the preview is restored correctly after the fragment is
@@ -862,6 +900,7 @@ class CameraxLauncherFragment : DialogFragment() {
                         // in-memory questionnaire and losing every photo already captured. Marshal
                         // all UI work to the main thread (lifecycleScope cancels if the fragment is
                         // gone) and recover in place instead of tearing the screen down.
+                        pendingCaptures.discard(file)
                         Timber.e(exception, "Image capture failed: ${exception.message}")
                         lifecycleScope.launch {
                             if (!isAdded) return@launch
@@ -940,7 +979,11 @@ class CameraxLauncherFragment : DialogFragment() {
      * [processImage] (2-class model only). With AI off, or a model that can't run here, only the
      * image-quality metrics are computed and the photo is saved without an AI result.
      */
-    private fun processCapturedImage(absolutePath: String, runAiInference: Boolean): ImageProcessingResult? {
+    private fun processCapturedImage(
+        absolutePath: String,
+        runAiInference: Boolean,
+        job: Job? = null,
+    ): ImageProcessingResult? {
         val active = (aiSelection as? AiModelSelection.Ready)?.active?.takeIf { runAiInference }
         if (active == null) {
             // Quality metrics only, from the same pipeline that would have run today's model.
@@ -952,14 +995,14 @@ class CameraxLauncherFragment : DialogFragment() {
         }
         return when {
             onnxScreeningPipeline.canRun(active.model) -> runOnnx(active, absolutePath, runAiInference = true)
-            active.model.pyTorchFallback -> processImage(absolutePath, active)
+            active.model.pyTorchFallback -> processImage(absolutePath, active, job)
             else -> processImage(absolutePath, active = null)
         }
     }
 
     private fun runOnnx(active: ActiveAiModel, absolutePath: String, runAiInference: Boolean) =
         onnxScreeningPipeline.process(active, absolutePath, screeningId, runAiInference)?.let {
-            ImageProcessingResult(it.resultMap, it.qualityProps, it.inferenceTimeMs)
+            ImageProcessingResult(it.resultMap, it.qualityProps, it.inferenceTimeMs, it.reportInference)
         }
 
     /**
@@ -969,7 +1012,7 @@ class CameraxLauncherFragment : DialogFragment() {
      *
      * @param active the model and rule to run, or null for image-quality metrics only.
      */
-    private fun processImage(absolutePath: String, active: ActiveAiModel?): ImageProcessingResult? {
+    private fun processImage(absolutePath: String, active: ActiveAiModel?, job: Job? = null): ImageProcessingResult? {
         val sourceMat = OpenCVUtils.scaleImageMat(absolutePath)
         if (sourceMat == null) {
             PostHogAnalytics.captureError("CameraxLauncherFragment", "Image processing failed: unable to decode image")
@@ -1003,6 +1046,7 @@ class CameraxLauncherFragment : DialogFragment() {
             )
             val members = active.model.activeMembers(active.rule)
             val runs = members.map { member ->
+                job?.ensureActive()
                 val assetName = assetByMemberId[member.id]
                     ?: throw IllegalStateException("Unknown PyTorch model member: ${member.id}")
                 pyTorchModuleCache.withModule(assetName) { module ->
@@ -1017,12 +1061,8 @@ class CameraxLauncherFragment : DialogFragment() {
                     runs.map { floatArrayOf(it.probability) },
                 )
             val combinedInferenceTimeMs = runs.sumOf { it.inferenceTimeMs }
-            classification.captureInferenceEvents(
-                screeningId = screeningId,
-                modelVersion = MODEL_VERSION,
-                memberTimesMs = runs.map { it.inferenceTimeMs },
-                combinedTimeMs = combinedInferenceTimeMs,
-            )
+            val memberTimesMs = runs.map { it.inferenceTimeMs }
+            job?.ensureActive()
             ScreeningTimer.markStep(screeningId, "ai_inference_completed")
 
             Timber.d("Final prediction: %s", classification.finalClass.id)
@@ -1030,7 +1070,17 @@ class CameraxLauncherFragment : DialogFragment() {
                 resultMap = classification.toResultMap(),
                 qualityProps = qualityProps,
                 combinedInferenceTimeMs = combinedInferenceTimeMs,
+                reportInference = {
+                    classification.captureInferenceEvents(
+                        screeningId = screeningId,
+                        modelVersion = MODEL_VERSION,
+                        memberTimesMs = memberTimesMs,
+                        combinedTimeMs = combinedInferenceTimeMs,
+                    )
+                },
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Log.d("Error", "Error processing image ${e.printStackTrace()}")
             PostHogAnalytics.captureError("CameraxLauncherFragment", "Image processing failed: ${e.message}")
@@ -1052,48 +1102,36 @@ class CameraxLauncherFragment : DialogFragment() {
 
     private fun sigmoid(value: Float): Float = (1 / (1 + exp(-value))).toFloat()
 
-    fun View.setSafeOnClickListener(interval: Long = 1000, onSafeClick: (View) -> Unit) {
-        var lastClickTime = 0L
-        val safeClickListener = object : View.OnClickListener {
-            override fun onClick(v: View) {
-                val currentTime = SystemClock.elapsedRealtime()
-                if (currentTime - lastClickTime < interval) return
-                lastClickTime = currentTime
-                onSafeClick(v)
-            }
-        }
-        setOnClickListener(safeClickListener)
-    }
-    private suspend fun onPhotoSelected(absolutePath : String){
-        // Show the blocking "processing" overlay for the whole submit so the user sees work is
-        // happening and can't submit again while the (potentially slow) AI inference runs.
+    private suspend fun onPhotoSelected(absolutePath: String) {
         cameraxViewModel.onProcessingStarted()
         try {
-            val aiEnabled = cameraxViewModel.isAiInferenceEnabled()
-            // The AI pipeline (processImage and everything it calls) is frozen and stays here; the
-            // ViewModel only consumes its already-computed output to build the result + analytics.
-            val processingResult = if (aiEnabled) {
-                // Wait for model load to finish before forwarding on Dispatchers.IO.
-                // Without this the IO-thread forward pass can race with model load on
-                // Main, hit a null Module, throw, and surface as "Error" — which the
-                // case-level combine then reads as Non-Suspicious (false negative).
-                initModelJob?.join()
-                // AI may have been switched on after the dialog opened: pick the model now.
-                if (aiSelection == null) {
-                    aiSelection = aiModelSelector.forScreening(screeningId)
-                }
-                withContext(Dispatchers.IO) {
-                    processCapturedImage(absolutePath, runAiInference = true)
-                }
+            val state = cameraxViewModel.uiState.value
+            val aiEnabled = withContext(Dispatchers.IO) { cameraxViewModel.isAiInferenceEnabled() }
+            if (aiEnabled) initModelJob?.join()
+            // A disabled flag must not consume pending inference while a stale enabled
+            // initialization is still completing. In that case just compute quality metrics.
+            val pending = if (initModelJob?.isCompleted == true && aiEnabled == (aiSelection != null)) {
+                previewAnalysis.take(state)
             } else {
-                withContext(Dispatchers.IO) {
-                    processCapturedImage(absolutePath, runAiInference = false)
-                }
+                previewAnalysis.discard()
+                null
             }
+            // A quick tap waits for this exact capture. Flag changes, a failed preview attempt or
+            // a recreated view without work fall back to the original submit-time path.
+            val processingResult = pending?.await() ?: withContext(Dispatchers.IO) {
+                if (aiEnabled) {
+                    if (aiSelection == null) aiSelection = aiModelSelector.forScreening(screeningId)
+                }
+                processCapturedImage(absolutePath, aiEnabled, coroutineContext[Job])
+            }
+            // Keep the rename and result publication together on the main thread so lifecycle
+            // cancellation cannot interrupt the handoff after the file leaves the staging area.
+            val acceptedFile = pendingCaptures.accept(File(absolutePath))
+            processingResult?.reportInference?.invoke()
             val resultMap = processingResult?.resultMap?.takeIf { it.isNotEmpty() }
 
             val captureResult = cameraxViewModel.preparePhotoCapture(
-                absolutePath = absolutePath,
+                absolutePath = acceptedFile.absolutePath,
                 aiEnabled = aiEnabled,
                 resultMap = resultMap,
                 qualityProps = processingResult?.qualityProps,
@@ -1110,6 +1148,8 @@ class CameraxLauncherFragment : DialogFragment() {
             activity?.showToast(captureResult.toastMessage, Toast.LENGTH_SHORT)
             // Success: the dialog dismisses, taking the overlay with it.
             dismiss()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             // Never leave the user stuck behind the overlay: hide it, surface a message and let
             // them retry submitting from the preview.
@@ -1131,24 +1171,14 @@ class CameraxLauncherFragment : DialogFragment() {
         if(this::cameraExecutor.isInitialized){
             cameraExecutor.shutdown()
         }
-        shutterSound?.release()
-        shutterSound = null
     }
 
     private fun deleteOrphanCaptureFile(path: String?) {
-        if (path.isNullOrBlank() || !::appFilesDir.isInitialized) return
-        val filesRoot = appFilesDir
+        if (path.isNullOrBlank()) return
+        val store = pendingCaptures
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching {
-                val file = File(path)
-                if (
-                    file.name.startsWith("IMG_") &&
-                        file.parentFile?.canonicalPath == filesRoot.canonicalPath &&
-                        file.exists()
-                ) {
-                    file.delete()
-                }
-            }.onFailure { Timber.w(it, "Failed to delete discarded capture file %s", path) }
+            runCatching { store.discard(File(path)) }
+                .onFailure { Timber.w(it, "Failed to delete discarded capture") }
         }
     }
 
@@ -1156,13 +1186,14 @@ class CameraxLauncherFragment : DialogFragment() {
         val resultMap: Map<String, Any>,
         val qualityProps: Map<String, Any>,
         val combinedInferenceTimeMs: Long,
+        val reportInference: () -> Unit = {},
     )
 
     private data class MemberRun(val probability: Float, val inferenceTimeMs: Long)
 
     companion object {
         private const val ICON_ROTATE_ANIM_MS = 200L
-        private const val PREVIEW_MAX_DIMENSION_PX = 2048
+        private const val PREVIEW_MAX_DIMENSION_PX = 1440
         private const val ARG_SAVED_PHOTO_URI = "arg_saved_photo_uri"
         private const val ARG_SCREENING_ID = "arg_screening_id"
         private const val MODEL_VERSION = "v38"

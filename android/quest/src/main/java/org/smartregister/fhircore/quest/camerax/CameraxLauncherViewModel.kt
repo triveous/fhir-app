@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.ViewModel
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,6 +55,44 @@ data class CameraUiState(
     // blocking "processing" overlay so the user knows work is happening and can't submit twice.
     val isProcessing: Boolean = false,
 )
+
+/**
+ * A single in-flight or completed analysis owned by the camera view. Only the exact JPEG revision
+ * that was reviewed can consume it. A retake changes path, a rotation changes version at that path.
+ * All calls are made on the UI thread. Cancelling a native forward pass may take until it returns,
+ * so drop the reference immediately and never let the worker publish a result on its own.
+ */
+internal class PreviewAnalysis<T> {
+    private var pending: Deferred<T>? = null
+    private var path: String? = null
+    private var version = 0
+
+    fun start(state: CameraUiState, work: Deferred<T>) {
+        discard()
+        path = state.capturedFilePath
+        version = state.previewVersion
+        pending = work
+    }
+
+    fun take(state: CameraUiState): Deferred<T>? {
+        if (state.mode != CameraMode.PREVIEW || state.isRotating || path == null ||
+            state.capturedFilePath != path || state.previewVersion != version
+        ) {
+            discard()
+            return null
+        }
+        val work = pending
+        pending = null
+        path = null
+        return work?.takeUnless { it.isCancelled }
+    }
+
+    fun discard() {
+        pending?.cancel()
+        pending = null
+        path = null
+    }
+}
 
 /** Device hold and canonicalization details recorded for a single captured photo. */
 data class CaptureOrientationMetadata(

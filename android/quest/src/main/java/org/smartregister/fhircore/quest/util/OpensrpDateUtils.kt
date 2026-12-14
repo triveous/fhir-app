@@ -10,6 +10,21 @@ import java.util.TimeZone
 
 object OpensrpDateUtils {
 
+    /** One instance per list load. SimpleDateFormat is mutable and cannot be shared across jobs. */
+    class RegistrationDates {
+        private val input = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.getDefault())
+        private val display = SimpleDateFormat("dd-MMM-yyyy hh:mm a", Locale.getDefault())
+
+        fun parse(patient: Patient): Date? {
+            val value = patient.extension.firstOrNull {
+                it.url?.substringAfterLast("/") == "patient-registraion-date"
+            }?.value?.asStringValue()?.takeIf { it.isNotEmpty() } ?: return null
+            return runCatching { input.parse(value) }.getOrNull()
+        }
+
+        fun format(date: Date): String = display.format(date)
+    }
+
     fun convertToDate(input: Date): String {
         val outputFormat = SimpleDateFormat("dd-MMM-yyyy hh:mm a", Locale.getDefault())
         outputFormat.timeZone = TimeZone.getDefault()

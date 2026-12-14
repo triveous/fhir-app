@@ -22,7 +22,6 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import dagger.hilt.android.AndroidEntryPoint
-import kotlinx.coroutines.delay
 import org.smartregister.fhircore.engine.domain.networkUtils.HttpConstants.SELECT_YOUR_SITE_URL
 import org.smartregister.fhircore.engine.domain.repository.SelectYourSiteRepository
 import org.smartregister.fhircore.engine.ui.base.BaseMultiLanguageActivity
@@ -55,7 +54,6 @@ class SplashActivity : BaseMultiLanguageActivity() {
             SplashScreen()
             LaunchedEffect(key1 = true) {
                 val fhirBaseUrl = sharedPreferencesHelper.getFhirBaseUrlWithoutDefaultValue()
-                delay( 1000)
                 val target = when {
                     fhirBaseUrl.isNullOrEmpty() -> SelectSiteScreenActivity::class.java
                     isStoredSiteStale(fhirBaseUrl) -> {

@@ -22,16 +22,14 @@ import android.content.Context
 import android.os.SystemClock
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.EnumSet
-import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import org.smartregister.fhircore.quest.util.PostHogAnalytics
 import timber.log.Timber
 
 /**
- * App-scoped owner of the ONNX screening models. Each model's sessions are created once per process
- * (not once per camera dialog, as the PyTorch modules are) straight from the asset bytes, so
- * nothing is copied to `filesDir`.
+ * App-scoped owner of ONNX sessions. Sessions are reused across captures until memory pressure
+ * requires eviction. Each asset is read directly from the APK as its session is created.
  *
  * Loading is lazy and thread-safe: [warmUp] and [run] may race and a model is still created
  * exactly once. A failed load is not cached, so the next call retries.
@@ -45,21 +43,23 @@ class OnnxInferenceEngine @Inject constructor(@ApplicationContext private val co
   fun isBundled(model: ModelDescriptor): Boolean =
     model.onnxAssets.isNotEmpty() && model.onnxAssets.all { it in bundledAssets }
 
-  private val loaded = ConcurrentHashMap<String, LoadedModel>()
-  private val loadLock = Any()
+  private val loaded = mutableMapOf<String, LoadedModel>()
 
   /** Loads [model] and runs one warm-up pass. Blocking; call off the main thread. */
+  @Synchronized
   fun warmUp(model: ModelDescriptor) {
     load(model)
   }
 
   /** The input [model] declares, loading it if needed. Blocking. */
+  @Synchronized
   fun inputSpec(model: ModelDescriptor): ModelInputSpec = load(model).runner.inputSpec
 
   /**
    * Runs the members of [model] in [members] on [bgrHwc] (the bytes of a CV_8UC3 Mat sized to
    * [inputSpec]). Blocking.
    */
+  @Synchronized
   fun run(model: ModelDescriptor, members: List<ModelMember>, bgrHwc: ByteArray): OnnxRunResult {
     val loadedModel = load(model)
     val indices = members.map { member -> model.members.indexOfFirst { it.id == member.id } }
@@ -72,18 +72,30 @@ class OnnxInferenceEngine @Inject constructor(@ApplicationContext private val co
     )
   }
 
-  private fun load(model: ModelDescriptor): LoadedModel {
-    loaded[model.id]?.let {
-      return it
+  /** Shares the lock with inference. Called off Main so a running session is never closed mid-run. */
+  @Synchronized
+  fun releaseSessions() {
+    loaded.values.forEach {
+      runCatching { it.runner.close() }.onFailure { error -> Timber.w(error, "Closing ONNX session") }
     }
-    synchronized(loadLock) {
-      loaded[model.id]?.let {
-        return it
-      }
+    loaded.clear()
+  }
+
+  private fun load(model: ModelDescriptor): LoadedModel =
+    loaded.getOrPut(model.id) {
       val startedMs = SystemClock.elapsedRealtime()
-      val files = model.onnxAssets.map { name -> context.assets.open(name).use { it.readBytes() } }
+      // A replayable iterable lets provider fallback reopen the files without pinning the whole
+      // ensemble in the Java heap at once.
+      val files = model.onnxAssets.asSequence().map { name ->
+        context.assets.open(name).use { it.readBytes() }
+      }.asIterable()
       val (runner, provider) = createRunner(model, files, OnnxModelContract.EXECUTION_PROVIDER)
-      runner.warmUp()
+      try {
+        runner.warmUp()
+      } catch (error: Throwable) {
+        runner.close()
+        throw error
+      }
       Timber.i(
         "ONNX model %s ready on %s in %d ms, input %s",
         model.id,
@@ -91,9 +103,8 @@ class OnnxInferenceEngine @Inject constructor(@ApplicationContext private val co
         SystemClock.elapsedRealtime() - startedMs,
         runner.inputSpec,
       )
-      return LoadedModel(runner, provider).also { loaded[model.id] = it }
+      LoadedModel(runner, provider)
     }
-  }
 
   /**
    * Accelerated providers do not throw on unsupported hardware — ORT just assigns the nodes it
@@ -101,7 +112,7 @@ class OnnxInferenceEngine @Inject constructor(@ApplicationContext private val co
    */
   private fun createRunner(
     model: ModelDescriptor,
-    files: List<ByteArray>,
+    files: Iterable<ByteArray>,
     preferred: ExecutionProvider,
   ): Pair<OnnxModelRunner, ExecutionProvider> {
     fun runner(options: OrtSession.SessionOptions) =

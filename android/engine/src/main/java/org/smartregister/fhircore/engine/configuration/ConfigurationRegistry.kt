@@ -152,7 +152,6 @@ constructor(
       return configCacheMap[configKey] as T
     }
     val lang=Locale(sharedPreferencesHelper.read(SharedPreferenceKey.KEY_LANGUAGE_CODE.name, Locale.ENGLISH.toLanguageTag())?:Locale.ENGLISH.toLanguageTag())
-    println("1 retrieveConfiguration--> lang-->$lang")
     val decodedConfig =
       localizationHelper
         .parseTemplate(
@@ -167,7 +166,6 @@ constructor(
 
   inline fun <reified T : Configuration> retrieveConfigurations(configType: ConfigType): List<T> {
     val lang=Locale(sharedPreferencesHelper.read(SharedPreferenceKey.KEY_LANGUAGE_CODE.name, Locale.ENGLISH.toLanguageTag())?:Locale.ENGLISH.toLanguageTag())
-    println("2 retrieveConfigurations --> lang-->$lang")
     return configsJsonMap.values
       .filter {
         try {

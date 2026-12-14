@@ -518,4 +518,39 @@ class CameraxLauncherViewModelTest {
         assertTrue(result.stringExtras.isEmpty())
         verify { PostHogAnalytics.capture(PostHogAnalytics.Events.PHOTO_CAPTURED, any()) }
     }
+
+    @Test
+    fun previewResultCanOnlyBeConsumedOnceForTheExactJpeg() = runBlocking {
+        val analysis = PreviewAnalysis<String>()
+        val state = CameraUiState(mode = CameraMode.PREVIEW, capturedFilePath = "current.jpeg")
+        val first = kotlinx.coroutines.CompletableDeferred("original")
+        analysis.start(state, first)
+        assertNull(analysis.take(state.copy(previewVersion = 1)))
+
+        val rotated = state.copy(previewVersion = 1)
+        analysis.start(rotated, kotlinx.coroutines.CompletableDeferred("rotated"))
+        assertEquals("rotated", analysis.take(rotated)?.await())
+        assertNull(analysis.take(rotated))
+    }
+
+    @Test
+    fun retakeRotationAndViewDestructionCancelAnyOutstandingPreviewWork() {
+        val analysis = PreviewAnalysis<String>()
+        val state = CameraUiState(mode = CameraMode.PREVIEW, capturedFilePath = "first.jpeg")
+        listOf(
+            state.copy(capturedFilePath = "second.jpeg"),
+            state.copy(isRotating = true),
+            state.copy(mode = CameraMode.CAPTURE),
+        ).forEach { changed ->
+            val work = kotlinx.coroutines.CompletableDeferred<String>()
+            analysis.start(state, work)
+            assertNull(analysis.take(changed))
+            assertTrue(work.isCancelled)
+        }
+        val abandoned = kotlinx.coroutines.CompletableDeferred<String>()
+        analysis.start(state, abandoned)
+        analysis.discard()
+        assertTrue(abandoned.isCancelled)
+        assertNull(analysis.take(state))
+    }
 }

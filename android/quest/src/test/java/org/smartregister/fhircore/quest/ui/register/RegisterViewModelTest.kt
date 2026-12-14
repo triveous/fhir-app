@@ -26,6 +26,7 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.runs
+import io.mockk.spyk
 import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import org.hl7.fhir.r4.model.Coding
@@ -83,16 +84,20 @@ class RegisterViewModelTest : RobolectricTest() {
     hiltRule.inject()
     registerRepository = mockk()
     sharedPreferencesHelper = mockk()
-//    registerViewModel =
-//      spyk(
-//        RegisterViewModel(
-//          registerRepository = registerRepository,
-//          configurationRegistry = configurationRegistry,
-//          sharedPreferencesHelper = sharedPreferencesHelper,
-//          dispatcherProvider = dispatcherProvider,
-//          resourceDataRulesExecutor = resourceDataRulesExecutor,
-//        ),
-//      )
+    registerViewModel =
+      spyk(
+        RegisterViewModel(
+          registerRepository = registerRepository,
+          configurationRegistry = configurationRegistry,
+          sharedPreferencesHelper = sharedPreferencesHelper,
+          dispatcherProvider = dispatcherProvider,
+          resourceDataRulesExecutor = resourceDataRulesExecutor,
+          secureSharedPreference = mockk(relaxed = true),
+          fhirEngine = mockk(relaxed = true),
+          featureFlagUtil = mockk(relaxed = true),
+          userSwitchManager = mockk(relaxed = true),
+        ),
+      )
 
     every {
       sharedPreferencesHelper.read(SharedPreferenceKey.LAST_SYNC_TIMESTAMP.name, null)

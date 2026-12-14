@@ -117,4 +117,28 @@ class AppSyncWorkerTest : RobolectricTest() {
       AppSyncWorker.mutex.unlock()
     }
   }
+
+  @Test
+  fun streamedImageIsReplayableAndPreservesEveryByte() {
+    val image = ByteArray(1024 * 1024 + 7) { it.toByte() }
+    var opens = 0
+    val body = ImageUploadBody(null, image.size.toLong()) {
+      opens++
+      image.inputStream()
+    }
+    Assert.assertEquals(image.size.toLong(), body.contentLength())
+    Assert.assertEquals(0, opens)
+    repeat(2) {
+      val buffer = okio.Buffer()
+      body.writeTo(buffer)
+      Assert.assertArrayEquals(image, buffer.readByteArray())
+    }
+    Assert.assertEquals(2, opens)
+  }
+
+  @Test
+  fun incompleteImageCannotBeReportedAsUploaded() {
+    val body = ImageUploadBody(null, 10L) { byteArrayOf(1, 2).inputStream() }
+    Assert.assertThrows(java.io.IOException::class.java) { body.writeTo(okio.Buffer()) }
+  }
 }

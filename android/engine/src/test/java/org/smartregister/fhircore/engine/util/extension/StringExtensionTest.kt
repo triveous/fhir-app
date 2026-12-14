@@ -70,4 +70,14 @@ class StringExtensionTest {
 
     Assert.assertEquals(expected, beforeFormatExampleOne.spaceByUppercase())
   }
+
+  @Test
+  fun interpolationHandlesCustomDelimitersAndUnresolvedKeys() {
+    val values = mapOf("name" to "A", "region" to "@{name}")
+    val literal = "text with no placeholders"
+    Assert.assertSame(literal, literal.interpolate(values))
+    Assert.assertEquals("A / @{unknown}", "@{ region } / @{ unknown }".interpolate(values))
+    Assert.assertEquals("A", "{{ name }}".interpolate(values, "{{", "}}"))
+    Assert.assertEquals("A", "[[ name ]]".interpolate(values, "[[", "]]"))
+  }
 }

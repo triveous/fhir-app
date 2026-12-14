@@ -31,6 +31,13 @@ const val DEFAULT_PLACEHOLDER_SUFFIX = "}"
 const val BLACK_COLOR_HEX_CODE = "#000000"
 const val TRUE = "true"
 
+private val placeholderWhitespace = Regex("\\s+")
+private fun placeholderRegex(prefix: String, suffix: String) =
+  Regex(Pattern.quote(prefix) + ".*?" + Pattern.quote(suffix))
+
+private val actionPlaceholder = placeholderRegex(DEFAULT_PLACEHOLDER_PREFIX, DEFAULT_PLACEHOLDER_SUFFIX)
+private val translationPlaceholder = placeholderRegex("{{", "}}")
+
 /**
  * Sample template string: { "saveFamilyButtonText" : {{ family.button.save }} } Sample properties
  * file content: family.button.save=Save Family
@@ -47,12 +54,17 @@ fun String.interpolate(
   lookupMap: Map<String, Any>,
   prefix: String = DEFAULT_PLACEHOLDER_PREFIX,
   suffix: String = DEFAULT_PLACEHOLDER_SUFFIX,
-): String =
-  try {
+): String {
+  if (!contains(prefix)) return this
+  val placeholder =
+    when {
+      prefix == DEFAULT_PLACEHOLDER_PREFIX && suffix == DEFAULT_PLACEHOLDER_SUFFIX -> actionPlaceholder
+      prefix == "{{" && suffix == "}}" -> translationPlaceholder
+      else -> placeholderRegex(prefix, suffix)
+    }
+  return try {
     StringSubstitutor.replace(
-      this.replace(Pattern.quote(prefix).plus(".*?").plus(Pattern.quote(suffix)).toRegex()) {
-        it.value.replace("\\s+".toRegex(), "")
-      },
+      replace(placeholder) { it.value.replace(placeholderWhitespace, "") },
       lookupMap,
       prefix,
       suffix,
@@ -61,6 +73,7 @@ fun String.interpolate(
     Timber.e(e)
     this
   }
+}
 
 /**
  * Wrapper method around the Java text formatter

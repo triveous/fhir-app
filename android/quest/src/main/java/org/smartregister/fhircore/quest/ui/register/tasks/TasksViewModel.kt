@@ -28,10 +28,7 @@ import androidx.compose.ui.util.fastMapNotNull
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.android.fhir.FhirEngine
-import com.google.android.fhir.search.search
-import com.google.gson.Gson
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,10 +48,8 @@ import org.smartregister.fhircore.engine.domain.model.SnackBarMessageConfig
 import org.smartregister.fhircore.engine.util.DispatcherProvider
 import org.smartregister.fhircore.engine.util.SharedPreferenceKey
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
-import org.smartregister.fhircore.engine.util.extension.logicalId
 import org.smartregister.fhircore.engine.util.extension.valueToString
 import org.smartregister.fhircore.quest.ui.register.patients.RegisterUiState
-import org.smartregister.fhircore.quest.ui.register.patients.RegisterViewModel.TaskItem
 import org.smartregister.fhircore.quest.util.TaskProgressState
 import org.smartregister.model.practitioner.FhirPractitionerDetails
 import javax.inject.Inject
@@ -99,7 +94,6 @@ constructor(
   private val _selectedFilter = MutableStateFlow<Pair<String,String>>(Pair(TaskCode.URGENT_REFER_TO_HOSPITAL.code, ""))
   val selectedFilter: StateFlow<Pair<String,String>> = _selectedFilter
 
-  private var previousCode = ""
 
   private fun getPractitionerDetails() : FhirPractitionerDetails? {
       return sharedPreferencesHelper.read<FhirPractitionerDetails>(
@@ -113,83 +107,40 @@ constructor(
   }
 
   fun getAllLatestTasks() {
-    viewModelScope.launch {
-      _isFetching.value = true
-      val practitionerDetails = getPractitionerDetails()
-      val practitionerId = practitionerDetails?.id.toString().substringAfterLast("/")
-
-      // Fetch tasks and patients in parallel
-      val tasksDeferred = async { fhirEngine.search<Task> { } }
-      val patientsDeferred = async { fhirEngine.search<Patient> { } }
-
-      val allTasks = tasksDeferred.await().fastMap { it.resource }
-      val patients = patientsDeferred.await().fastMap { it.resource.toResourceData() }
-        .associateBy { it.patient?.logicalId } // Use associateBy to create map with ID as key
-
-      val tasksWithPatient = allTasks.fastMapNotNull { task ->
-
-        val taskOwnerId = task.owner?.reference?.toString()?.substringAfterLast("/") ?: ""
-        val patientId = task?.`for`?.reference?.toString()?.substringAfter("/") ?: return@fastMapNotNull null
-        if (taskOwnerId == practitionerId && task.status != TaskStatus.REJECTED && patients.containsKey(patientId)) {
-          TaskItem(task = task, patient = patients[patientId]?.patient)
-        } else {
-          null
-        }
-      }.fastDistinctBy { it.task.logicalId }
-
-      val allCodeAndDisplay = tasksWithPatient.fastMapNotNull { taskWithPatient ->
-        getTaskCodeWithValue(taskWithPatient)
-      }.flatten().fastDistinctBy { it.first }.sortedByDescending { it.second }
-      _allTaskCodeWithValues.value = allCodeAndDisplay
-      _selectedFilter.value = allCodeAndDisplay.first()
-      println("allCodeAndDisplay --> ${Gson().toJson(allCodeAndDisplay)}")
-
-      _allLatestTasksStateFlow.value = tasksWithPatient.fastDistinctBy { it.task.logicalId }
-      _isFetching.value = false
+    _isFetching.value = true
+    viewModelScope.launch(dispatcherProvider.io()) {
+      try {
+        val practitionerId = getPractitionerDetails()?.id.toString().substringAfterLast("/")
+        val tasks = fhirEngine.loadAssignedTasks(practitionerId, toItem = ::TaskItem)
+        val codes = tasks.flatMap { getTaskCodeWithValue(it).orEmpty() }
+          .fastDistinctBy { it.first }
+          .sortedByDescending { it.second }
+        _allTaskCodeWithValues.value = codes
+        codes.firstOrNull()?.let { _selectedFilter.value = it }
+        _allLatestTasksStateFlow.value = tasks
+      } finally {
+        _isFetching.value = false
+      }
     }
   }
 
-  fun getFilteredTasks(filter:Pair<String,String>,status: TaskStatus, priority: TaskProgressState){
-    val tasks = _allLatestTasksStateFlow.value
-    var newTasks : List<TaskItem> = emptyList<TaskItem>()
+  fun getFilteredTasks(filter: Pair<String, String>, status: TaskStatus, priority: TaskProgressState) {
     _isFetching.value = true
-    newTasks = tasks.fastFilter { task ->
-      // Get the list of pairs for the task (assuming this returns a list of pairs or null)
-      val list = getTaskCodeWithValue(task)
-
-      // Filter the list to check if any element's 'first' matches 'filter.first'
-      val filteredList = list?.fastFilter { it.first == filter.first } ?: emptyList()
-
-      // Keep the task if the filtered list is not empty
-      filteredList.isNotEmpty()
-    }
-
-    newTasks = newTasks.fastFilter {
-      if (status == TaskStatus.REQUESTED){
-        if (priority == TaskProgressState.NOT_CONTACTED){
-          it.task.output.isNullOrEmpty()
-        }else{
-          it.task.output.takeIf { it.isNotEmpty() }?.get(0)?.value.valueToString() == priority.text
+    _filteredTasksStateFlow.value = _allLatestTasksStateFlow.value.fastFilter { item ->
+      val matchesCode = getTaskCodeWithValue(item)?.any { it.first == filter.first } == true
+      matchesCode && item.task.status != TaskStatus.REJECTED &&
+        if (status == TaskStatus.REQUESTED && priority == TaskProgressState.NOT_CONTACTED) {
+          item.task.output.isNullOrEmpty()
+        } else {
+          item.task.output.firstOrNull()?.value.valueToString() == priority.text
         }
-      }else if (status == TaskStatus.INPROGRESS){
-        it.task.output.takeIf { it.isNotEmpty() }?.firstOrNull()?.value.valueToString() == priority.text
-      }else{
-        it.task.output.takeIf { it.isNotEmpty() }?.firstOrNull()?.value.valueToString() == priority.text
-      }
-    }
-
-    newTasks = newTasks.fastFilter {
-      it.task.status != TaskStatus.REJECTED
-    }.fastDistinctBy { it.task.logicalId
     }.sortedByDescending { it.task.meta?.lastUpdated }
-
-    _filteredTasksStateFlow.value = newTasks
     _isFetching.value = false
-
   }
 
   internal fun getTaskCodeWithValue(taskWithPatient: TaskItem): List<Pair<String, String>>? {
-    return taskWithPatient.task.input?.fastMapIndexedNotNull { index, input ->
+    var previousCode = ""
+    return taskWithPatient.task.input?.fastMapIndexedNotNull { _, input ->
       var codes = input.value?.getNamedProperty("code")?.values?.fastMapNotNull { code ->
         code.valueToString()
       }
@@ -362,15 +313,6 @@ constructor(
     val payloadJson: String
   )
 
-  // Helper function to convert Patient to ResourceData
-  private fun Patient.toResourceData(): AllPatientsResourceData {
-    return AllPatientsResourceData(
-      id = id,
-      meta = meta,
-      resourceType = AllPatientsResourceType.Patient,
-      patient = this
-    )
-  }
     // ResourceData class with all three types and meta information
   data class AllPatientsResourceData(
     val id: String,

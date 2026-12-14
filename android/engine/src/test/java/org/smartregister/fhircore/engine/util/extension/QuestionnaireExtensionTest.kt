@@ -362,4 +362,18 @@ class QuestionnaireExtensionTest {
 
     // TODO: test valid JSON
   }
+
+  @Test
+  fun prepopulationUsesTheFirstUsableValueForEachOccurrence() {
+    val group = Questionnaire.QuestionnaireItemComponent().apply { linkId = "parent" }
+    val one = group.addItem().apply { linkId = "repeated" }
+    val two = group.addItem().apply { linkId = "repeated" }
+    val params = listOf("", "@{missing}", "first", "last").map {
+      ActionParameter("key", linkId = "repeated", dataType = DataType.STRING, value = it)
+    }
+    listOf(group).prePopulateInitialValues("@{", params)
+    Assert.assertEquals("first", one.initialFirstRep.value.primitiveValue())
+    Assert.assertEquals("first", two.initialFirstRep.value.primitiveValue())
+    Assert.assertNotSame(one.initialFirstRep.value, two.initialFirstRep.value)
+  }
 }

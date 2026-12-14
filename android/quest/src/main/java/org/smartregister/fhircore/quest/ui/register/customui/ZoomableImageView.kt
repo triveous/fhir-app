@@ -45,6 +45,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         imageMatrix = imgMatrix
     }
 
+    /** One-shot notification once the requested image has decoded, ignoring Glide's clear. */
+    internal var onNextImageReady: (() -> Unit)? = null
+
     override fun setImageDrawable(drawable: Drawable?) {
         super.setImageDrawable(drawable)
         saveScale = 1f
@@ -52,6 +55,11 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         oldMeasuredHeight = 0
         imgMatrix.reset()
         imageMatrix = imgMatrix
+        if (drawable != null) {
+            val ready = onNextImageReady
+            onNextImageReady = null
+            ready?.invoke()
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

@@ -35,7 +35,7 @@ import ai.onnxruntime.TensorInfo
  * ownership of [sessionOptions]; the sessions are closed by [close].
  */
 class OnnxModelRunner(
-  models: List<ByteArray>,
+  models: Iterable<ByteArray>,
   sessionOptions: OrtSession.SessionOptions,
   defaultInputSize: Int = OnnxModelContract.DEFAULT_INPUT_SIZE,
   private val preprocessing: InputPreprocessing = InputPreprocessing.RAW_BGR,
@@ -50,10 +50,10 @@ class OnnxModelRunner(
   private val inputSpecs: List<ModelInputSpec>
 
   init {
-    require(models.isNotEmpty()) { "At least one ONNX model is required" }
     val created = mutableListOf<OrtSession>()
     try {
       models.forEach { created += environment.createSession(it, sessionOptions) }
+      require(created.isNotEmpty()) { "At least one ONNX model is required" }
       inputSpecs = created.map { inputSpecOf(it, defaultInputSize) }
       val first = inputSpecs.first()
       require(inputSpecs.all { it.height == first.height && it.width == first.width }) {

@@ -160,8 +160,10 @@ open class AppMainActivity() : BaseMultiLanguageActivity(), QuestionnaireHandler
     val fragmentManager = supportFragmentManager
     navHostFragment = fragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment?
       ?: NavHostFragment.create(R.navigation.application_nav_graph, bundleOf(
-        NavigationArg.SCREEN_TITLE to topMenuConfig?.display,
-        NavigationArg.REGISTER_ID to topMenuConfigId,
+        // The graph declares non-null strings, both defaulting to empty. An empty menu
+        // during recovery must not supply a null argument and crash before the first frame.
+        NavigationArg.SCREEN_TITLE to topMenuConfig?.display.orEmpty(),
+        NavigationArg.REGISTER_ID to topMenuConfigId.orEmpty(),
       )).also {
         fragmentManager.beginTransaction()
           .replace(R.id.nav_host_fragment, it)

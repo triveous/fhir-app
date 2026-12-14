@@ -43,7 +43,6 @@ import androidx.fragment.app.activityViewModels
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.findNavController
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
@@ -57,8 +56,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import org.hl7.fhir.r4.model.QuestionnaireResponse
 import org.smartregister.fhircore.engine.R
@@ -199,8 +196,6 @@ class RegisterFragment : Fragment(), OnSyncListener {
     // allSyncedPatientsStateFlow, and loadHomePatients() fetches only the visible summary cards
     // plus a count query instead of deserializing all 700+ full Patient resources.
     registerViewModel.getAllDraftResponses()
-    registerViewModel.getAllUnSyncedPatients()
-    registerViewModel.getAllUnSyncedPatientsImages()
 
     syncListenerManager.registerSyncListener(this, lifecycle)
 
@@ -297,8 +292,6 @@ class RegisterFragment : Fragment(), OnSyncListener {
           registerViewModel.loadHomePatients()
           // getAllSyncedPatients() skipped: not displayed on the home register (see onResume).
           registerViewModel.getAllDraftResponses()
-          registerViewModel.getAllUnSyncedPatients()
-          registerViewModel.getAllUnSyncedPatientsImages()
         }
         isWaitingForImageUpload = false
       }
@@ -351,17 +344,14 @@ class RegisterFragment : Fragment(), OnSyncListener {
 
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
     viewLifecycleOwner.lifecycleScope.launch {
-      viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.CREATED) {
-        // Each register should have unique eventId
-        eventBus.events
-          .getFor(MainNavigationScreen.Home.eventId(registerFragmentArgs.registerId))
-          .onEach { appEvent ->
-            if (appEvent is AppEvent.OnSubmitQuestionnaire) {
-              handleQuestionnaireSubmission(appEvent.questionnaireSubmission)
-            }
+      // A fragment can outlive several register views. Keep one submission collector per view.
+      eventBus.events
+        .getFor(MainNavigationScreen.Home.eventId(registerFragmentArgs.registerId))
+        .collect { appEvent ->
+          if (appEvent is AppEvent.OnSubmitQuestionnaire) {
+            handleQuestionnaireSubmission(appEvent.questionnaireSubmission)
           }
-          .launchIn(lifecycleScope)
-      }
+        }
     }
   }
 

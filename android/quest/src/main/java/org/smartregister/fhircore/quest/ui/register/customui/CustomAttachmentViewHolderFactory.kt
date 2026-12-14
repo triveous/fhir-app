@@ -29,6 +29,7 @@ import androidx.core.content.FileProvider
 import androidx.core.os.bundleOf
 import androidx.lifecycle.lifecycleScope
 import com.bumptech.glide.Glide
+import com.bumptech.glide.load.DecodeFormat
 import com.google.android.fhir.FhirEngine
 import com.google.android.fhir.FhirEngineProvider
 import com.google.android.fhir.datacapture.extensions.MimeType
@@ -68,7 +69,6 @@ import org.hl7.fhir.r4.model.StringType
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
 import org.smartregister.fhircore.engine.util.FeatureFlagUtil
 import org.smartregister.fhircore.engine.util.FeatureFlagUtilEntryPoint
-import kotlinx.coroutines.runBlocking
 import org.smartregister.fhircore.engine.util.extension.logicalId
 import org.smartregister.fhircore.quest.BuildConfig
 import org.smartregister.fhircore.quest.R
@@ -81,6 +81,8 @@ import org.smartregister.fhircore.quest.util.SUSPICIOUS_NON_SUSPICIOUS_URL
 import org.smartregister.fhircore.quest.ml.ModelCatalog
 import timber.log.Timber
 import java.io.File
+import java.io.InputStream
+import java.io.IOException
 import java.math.BigDecimal
 import java.util.Date
 import java.util.UUID
@@ -220,7 +222,6 @@ internal object CustomAttachmentViewHolderFactory :
                 fileDeleteButton.setOnClickListener { view -> onDeleteClicked(view) }
                 displayValidationResult(questionnaireViewItem.validationResult)
 
-                displayAttachmentPreview(questionnaireViewItem, questionnaireItem)
             }
 
             private fun displayValidationResult(validationResult: ValidationResult) {
@@ -258,13 +259,18 @@ internal object CustomAttachmentViewHolderFactory :
                     return
                 }
 
-                answer.valueAttachment?.let { attachment ->
-                    displayPreview(
-                        attachmentType = getMimeType(attachment.contentType),
-                        attachmentTitle = attachment.title,
-                        attachmentByteArray = attachment.data,
-                        questionnaireItem = questionnaireItem
-                    )
+                val attachment = answer.valueAttachment
+                if (attachment == null) {
+                    clearPhotoPreview()
+                    clearFilePreview()
+                    return
+                }
+                val type = getMimeType(attachment.contentType)
+                if (type == MimeType.IMAGE.value && !attachment.hasData()) {
+                    clearFilePreview()
+                    displayImagePreview(attachment, questionnaireItem)
+                } else {
+                    displayPreview(type, attachment.title.orEmpty(), attachmentByteArray = attachment.data)
                 }
             }
 
@@ -298,31 +304,6 @@ internal object CustomAttachmentViewHolderFactory :
                 }
             }
 
-            private fun displayAttachmentPreview(
-                questionnaireViewItem: QuestionnaireViewItem,
-                questionnaireItem: Questionnaire.QuestionnaireItemComponent
-            ) {
-                // Check if the answer contains an attachment
-                val answer = questionnaireViewItem.answers.firstOrNull()
-                answer?.valueAttachment?.let { attachment ->
-                    // Determine the attachment type and display preview accordingly
-                    when (getMimeType(attachment.contentType)) {
-                        MimeType.IMAGE.value -> {
-                            // If it's an image attachment, display the preview
-                            displayImagePreview(attachment, questionnaireItem)
-                        }
-                        // Handle other attachment types if needed
-                        else -> {
-                            // Clear any existing preview for non-image attachments
-                            clearAttachmentPreview()
-                        }
-                    }
-                } ?: run {
-                    // If there's no attachment, clear any existing preview
-                    clearAttachmentPreview()
-                }
-            }
-
             private fun displayImagePreview(
                 attachment: Attachment,
                 questionnaireItem: Questionnaire.QuestionnaireItemComponent
@@ -339,7 +320,7 @@ internal object CustomAttachmentViewHolderFactory :
                                 questionnaireViewItem.questionnaireItem.linkId == itemLinkId &&
                                 questionnaireViewItem.answers.firstOrNull()?.valueAttachment?.title == attachment.title
                         ) {
-                            loadPhotoPreview(attachmentUri, attachmentTitle, questionnaireItem)
+                            loadPhotoPreview(attachmentUri, attachmentTitle)
                         }
                     }
             }
@@ -376,15 +357,6 @@ internal object CustomAttachmentViewHolderFactory :
                     Timber.w("Image not found in any location: $imageFileName")
                 }
                 return Uri.EMPTY
-            }
-
-            private fun clearAttachmentPreview() {
-                // Clear attachment preview logic
-                pendingPreviewJob?.cancel()
-                pendingPreviewJob = null
-                photoPreview.visibility = View.GONE
-                Glide.with(context).clear(photoThumbnail)
-                photoTitle.text = ""
             }
 
             private fun onTakePhotoClicked(
@@ -580,15 +552,14 @@ internal object CustomAttachmentViewHolderFactory :
                                 purgeDraftDocumentReference(previousAttachmentUrl)
 
                                 boundViewItem.setAnswer(answer)
+                                if (questionnaireViewItem !== boundViewItem) return@launch
                                 divider.visibility = View.VISIBLE
                                 displayPreview(
                                     attachmentType = attachmentMimeType,
                                     attachmentTitle = if (hasAiInferenceResult) "RESULT : ${aiResultLabel(predictionResult)}" else capturedFile.name,
                                     attachmentUri = attachmentUri,
-                                    questionnaireItem = questionnaireItem
                                 )
 
-                                //setAnswerFromAI(predictionResult,confidence)
                                 displaySnackbarOnUpload(view, attachmentMimeType)
                             }
 
@@ -622,49 +593,51 @@ internal object CustomAttachmentViewHolderFactory :
                         (result.get(OpenDocumentLauncherFragment.OPEN_DOCUMENT_RESULT_KEY)
                             ?: return@setFragmentResultListener)
                                 as Uri
-                    val attachmentByteArray = context.readBytesFromUri(attachmentUri)
-                    if (questionnaireItem.isGivenSizeOverLimit(attachmentByteArray.size.toBigDecimal())) {
-                        displayError(
-                            R.string.max_size_file_above_limit_validation_error_msg,
-                            questionnaireItem.maxSizeInMiBs,
-                        )
-
-                        displaySnackbar(view, R.string.upload_failed)
-                        return@setFragmentResultListener
-                    }
-
-                    val attachmentMimeTypeWithSubType = context.getMimeTypeFromUri(attachmentUri)
-                    val attachmentMimeType = getMimeType(attachmentMimeTypeWithSubType)
-                    if (!questionnaireItem.hasMimeType(attachmentMimeType)) {
-                        displayError(R.string.mime_type_wrong_media_format_validation_error_msg)
-                        displaySnackbar(view, R.string.upload_failed)
-                        return@setFragmentResultListener
-                    }
-
-                    val attachmentTitle = getFileName(attachmentUri)
-                    // Create a document reference to store the file later and use the document ref
-                    // permanent link in attachment url
-                    val doc = createDocumentReference(attachmentUri, attachmentMimeTypeWithSubType)
-                    val answer =
-                        QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
-                            // URL (DocumentReference id) intentionally omitted here; it is attached
-                            // below only after create(doc) succeeds. See the take-photo flow.
-                            value =
-                                Attachment().apply {
-                                    contentType = attachmentMimeTypeWithSubType
-                                    title = attachmentTitle
-                                    creation = Date()
-                                    language = ""
-                                }
-                        }
-
-                    // Pinned for the same reason as the take-photo path: the field is reassigned on
-                    // every bind(), and purging one slot while answering another deletes an image.
                     val boundViewItem = questionnaireViewItem
-                    val previousAttachmentUrl =
-                        boundViewItem.answers.firstOrNull()?.valueAttachment?.url
-
+                    val previousAttachmentUrl = boundViewItem.answers.firstOrNull()?.valueAttachment?.url
+                    val maxBytes = questionnaireItem.maxSizeInBytes ?: DEFAULT_SIZE
                     context.lifecycleScope.launch {
+                        // File pickers can return large or remote streams. Use bounded space even
+                        // when the provider does not know the file size in advance.
+                        val metadata = try {
+                            withContext(Dispatchers.IO) {
+                                val tooLarge = context.contentResolver.openInputStream(attachmentUri)
+                                    ?.use { it.exceedsLimit(maxBytes) }
+                                    ?: throw IOException("Attachment provider returned no stream")
+                                if (tooLarge) null
+                                else context.getMimeTypeFromUri(attachmentUri) to getFileName(attachmentUri)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (e: Exception) {
+                            Timber.w(e, "Unable to read attachment")
+                            displaySnackbar(view, R.string.upload_failed)
+                            return@launch
+                        }
+                        if (metadata == null) {
+                            displayError(
+                                R.string.max_size_file_above_limit_validation_error_msg,
+                                questionnaireItem.maxSizeInMiBs,
+                            )
+                            displaySnackbar(view, R.string.upload_failed)
+                            return@launch
+                        }
+                        val (contentType, attachmentTitle) = metadata
+                        val attachmentMimeType = getMimeType(contentType)
+                        if (!questionnaireItem.hasMimeType(attachmentMimeType)) {
+                            displayError(R.string.mime_type_wrong_media_format_validation_error_msg)
+                            displaySnackbar(view, R.string.upload_failed)
+                            return@launch
+                        }
+                        val doc = createDocumentReference(attachmentUri, contentType)
+                        val answer = QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+                            value = Attachment().apply {
+                                this.contentType = contentType
+                                title = attachmentTitle
+                                creation = Date()
+                                language = ""
+                            }
+                        }
                         try {
                             fhirEngine.create(doc)
                         } catch (e: Exception) {
@@ -676,12 +649,12 @@ internal object CustomAttachmentViewHolderFactory :
                         persistedAttachment?.url = doc.getUrl(sharedPreferencesHelper)
                         purgeDraftDocumentReference(previousAttachmentUrl)
                         boundViewItem.setAnswer(answer)
+                        if (questionnaireViewItem !== boundViewItem) return@launch
                         divider.visibility = View.VISIBLE
                         displayPreview(
                             attachmentType = attachmentMimeType,
                             attachmentTitle = attachmentTitle,
                             attachmentUri = attachmentUri,
-                            questionnaireItem = questionnaireItem
                         )
                         displaySnackbarOnUpload(view, attachmentMimeType)
                     }
@@ -703,7 +676,6 @@ internal object CustomAttachmentViewHolderFactory :
                 attachmentTitle: String,
                 attachmentByteArray: ByteArray? = null,
                 attachmentUri: Uri? = null,
-                questionnaireItem: Questionnaire.QuestionnaireItemComponent? = null,
             ) {
                 when (attachmentType) {
                     MimeType.AUDIO.value -> {
@@ -726,7 +698,7 @@ internal object CustomAttachmentViewHolderFactory :
                         if (attachmentByteArray != null) {
                             loadPhotoPreview(attachmentByteArray, attachmentTitle)
                         } else if (attachmentUri != null) {
-                            loadPhotoPreview(attachmentUri, attachmentTitle, questionnaireItem)
+                            loadPhotoPreview(attachmentUri, attachmentTitle)
                         }
                         clearFilePreview()
                     }
@@ -775,76 +747,18 @@ internal object CustomAttachmentViewHolderFactory :
             }
 
 
-            private fun loadPhotoPreview(
-                uri: Uri,
-                photoTitle: String,
-                questionnaireItem: Questionnaire.QuestionnaireItemComponent?
-            ) {
+            private fun loadPhotoPreview(uri: Uri, title: String) {
                 try {
                     photoPreview.visibility = View.VISIBLE
-                    Glide.with(context).load(uri).into(photoThumbnail)
-                    this.photoTitle.text = photoTitle
-
-                    val result = questionnaireItem?.getExtensionString(SUSPICIOUS_NON_SUSPICIOUS_URL)
-                    val confidence = questionnaireItem?.getExtensionString(CONFIDENCE_PERCENTAGE_URL)
-                    val m6Pred = questionnaireItem?.getExtensionString(MODEL6_PREDICTION_URL)
-                    val m6Conf = questionnaireItem?.getExtensionString(MODEL6_CONFIDENCE_URL)
-                    val m8Pred = questionnaireItem?.getExtensionString(MODEL8_PREDICTION_URL)
-                    val m8Conf = questionnaireItem?.getExtensionString(MODEL8_CONFIDENCE_URL)
-                    val m82Pred = questionnaireItem?.getExtensionString(MODEL82_PREDICTION_URL)
-                    val m82Conf = questionnaireItem?.getExtensionString(MODEL82_CONFIDENCE_URL)
-                    //setAnswerFromAI(result, confidence, m6Pred, m6Conf, m8Pred, m8Conf, m82Pred, m82Conf)
+                    Glide.with(context)
+                        .load(uri)
+                        .format(DecodeFormat.PREFER_RGB_565)
+                        .into(photoThumbnail)
+                    photoTitle.text = title
                 } catch (exc: Exception) {
-                    Timber.e("Failed to load photo preview: ${exc.message}")
+                    Timber.e(exc, "Failed to load photo preview")
                 }
             }
-
-            private fun setAnswerFromAI(
-                predictionResult: String?, confidence: String?,
-                m6Pred: String?, m6Conf: String?,
-                m8Pred: String?, m8Conf: String?,
-                m82Pred: String?, m82Conf: String?
-            ) {
-                // Build a comprehensive result string
-                val stringBuilder = StringBuilder()
-                if (!predictionResult.isNullOrEmpty()) {
-                    stringBuilder.append("Final: $predictionResult")
-
-                    if (!confidence.isNullOrEmpty()) {
-                        stringBuilder.append(" ($confidence%)")
-                    }
-
-                    stringBuilder.append("\n")
-                }
-
-//                if (!m6Pred.isNullOrEmpty()) {
-//                    stringBuilder.append("M6: $m6Pred")
-//                    if (!m6Conf.isNullOrEmpty()) stringBuilder.append(" ($m6Conf%)")
-//                    stringBuilder.append("\n")
-//                }
-//
-//                if (!m8Pred.isNullOrEmpty()) {
-//                    stringBuilder.append("M8: $m8Pred")
-//                    if (!m8Conf.isNullOrEmpty()) stringBuilder.append(" ($m8Conf%)")
-//                    stringBuilder.append("\n")
-//                }
-//
-//                if (!m82Pred.isNullOrEmpty()) {
-//                    stringBuilder.append("M82: $m82Pred")
-//                    if (!m82Conf.isNullOrEmpty()) stringBuilder.append(" ($m82Conf%)")
-//                }
-                val finalString = stringBuilder.toString().trim()
-                if (finalString.isNotEmpty()) {
-                    photoResult.text = finalString
-                    photoResult.visibility = View.VISIBLE
-                    // Hide separate confidence view as it is merged into the main text
-                    photoConfidence.visibility = View.GONE
-                } else {
-                    photoResult.visibility = View.GONE
-                    photoConfidence.visibility = View.GONE
-                }
-            }
-
 
             private fun clearPhotoPreview() {
                 pendingPreviewJob?.cancel()
@@ -896,13 +810,18 @@ internal object CustomAttachmentViewHolderFactory :
 
                 dialog.setContentView(rootLayout)
 
-                // Full-screen viewer is zoomable, so load at a bounded max dimension (2048px)
-                // instead of raw sensor resolution (~36-64MB ARGB_8888), with a default fallback.
+                // Full-screen viewer is zoomable, so load at a bounded max dimension (1440px)
+                // in RGB_565 instead of raw sensor resolution (~36-64MB ARGB_8888), with a fallback.
                 Glide.with(context)
                     .load(imageUri)
+                    .format(DecodeFormat.PREFER_RGB_565)
                     .fitCenter()
                     .override(PREVIEW_MAX_DIMENSION_PX)
-                    .error(Glide.with(context).load(imageUri))
+                    .error(
+                        Glide.with(context)
+                            .load(imageUri)
+                            .format(DecodeFormat.PREFER_RGB_565)
+                    )
                     .into(imageView)
 
                 dialog.setOnDismissListener {
@@ -1188,7 +1107,7 @@ internal object CustomAttachmentViewHolderFactory :
 
     private val sharedGson = Gson()
 
-    private const val PREVIEW_MAX_DIMENSION_PX = 2048
+    private const val PREVIEW_MAX_DIMENSION_PX = 1440
 
     internal val DOCUMENT_REFERENCE_ID_REGEX = Regex("DocumentReference/([^/]+)/")
 
@@ -1237,12 +1156,18 @@ internal object CustomAttachmentViewHolderFactory :
 private fun getMimeType(mimeType: String): String = mimeType.substringBefore("/")
 
 
-private fun Context.readBytesFromUri(uri: Uri): ByteArray {
-
-    return contentResolver.openInputStream(uri)?.use { it.buffered().readBytes() } ?: ByteArray(0)
-
+internal fun InputStream.exceedsLimit(maxBytes: BigDecimal): Boolean {
+    if (maxBytes.signum() < 0) return true
+    val limit = maxBytes.min(BigDecimal.valueOf(Long.MAX_VALUE)).toLong()
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    var total = 0L
+    while (true) {
+        val count = read(buffer)
+        if (count < 0) return false
+        if (count > limit - total) return true
+        total += count
+    }
 }
-
 
 private fun Context.getMimeTypeFromUri(uri: Uri): String {
 
@@ -1278,19 +1203,6 @@ private val BYTES_PER_MIB = BigDecimal(1048576)
 
 internal val Questionnaire.QuestionnaireItemComponent.maxSizeInMiBs: BigDecimal?
     get() = maxSizeInBytes?.div(BYTES_PER_MIB)
-
-
-/** Returns true if given size is above maximum size allowed. */
-
-private fun Questionnaire.QuestionnaireItemComponent.isGivenSizeOverLimit(
-
-    size: BigDecimal,
-
-    ): Boolean {
-
-    return size > (maxSizeInBytes ?: DEFAULT_SIZE)
-
-}
 
 
 //private val DocumentReference.url
