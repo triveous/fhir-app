@@ -28,11 +28,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.android.fhir.datacapture.extensions.asStringValue
-import org.hl7.fhir.r4.model.ContactPoint
-import org.hl7.fhir.r4.model.Enumerations
-import org.hl7.fhir.r4.model.Patient
 import org.hl7.fhir.r4.model.QuestionnaireResponse
-import org.smartregister.fhircore.engine.util.extension.yearsPassed
 import org.smartregister.fhircore.quest.R
 import org.smartregister.fhircore.quest.theme.Colors.BRANDEIS_BLUE
 import org.smartregister.fhircore.quest.theme.Colors.CRAYOLA
@@ -43,7 +39,6 @@ import org.smartregister.fhircore.quest.theme.bodyExtraBold
 import org.smartregister.fhircore.quest.theme.bodyNormal
 import org.smartregister.fhircore.quest.ui.main.components.FILTER
 import org.smartregister.fhircore.quest.util.OpensrpDateUtils.convertToDate
-import org.smartregister.fhircore.quest.util.OpensrpDateUtils.getRegistrationDateFromExtension
 
 @Composable
 internal fun DraftsItem(
@@ -131,8 +126,7 @@ internal fun DraftsItem(
 
 @Composable
 fun SyncedPatientCardItem(
-    patientData: Patient,
-    patient: RegisterViewModel.AllPatientsResourceData,
+    patient: RegisterViewModel.PatientSummary,
     // null = sync status not yet checked - show no icon rather than defaulting to "pending".
     isSynced: Boolean? = null,
 ) {
@@ -154,31 +148,16 @@ fun SyncedPatientCardItem(
                     modifier = Modifier.padding(vertical = 4.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    val isFemale = patientData.hasGender() &&
-                        patientData.gender == Enumerations.AdministrativeGender.FEMALE
                     Icon(
                         painter = painterResource(
-                            id = if (isFemale) R.drawable.ic_patient_female else R.drawable.ic_patient_male,
+                            id = if (patient.isFemale) R.drawable.ic_patient_female else R.drawable.ic_patient_male,
                         ),
                         contentDescription = FILTER,
-                        tint = if (isFemale) FEMALE_ICON_PINK else BRANDEIS_BLUE,
+                        tint = if (patient.isFemale) FEMALE_ICON_PINK else BRANDEIS_BLUE,
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        val fullName = patientData.nameFirstRep.nameAsSingleString
-                        val genderLetter = if (patientData.hasGender() &&
-                            patientData.gender != Enumerations.AdministrativeGender.NULL
-                        ) {
-                            patientData.gender.name.first().toString()
-                        } else {
-                            null
-                        }
-                        val ageYears = if (patientData.hasBirthDate()) {
-                            patientData.birthDate.yearsPassed().toString()
-                        } else {
-                            null
-                        }
-                        val nameSuffixParts = listOfNotNull(genderLetter, ageYears)
+                        val nameSuffixParts = listOfNotNull(patient.genderLetter, patient.ageYears)
                         val nameSuffix = if (nameSuffixParts.isNotEmpty()) {
                             ", " + nameSuffixParts.joinToString(", ")
                         } else {
@@ -186,7 +165,7 @@ fun SyncedPatientCardItem(
                         }
                         Row {
                             Text(
-                                text = fullName,
+                                text = patient.fullName,
                                 style = body18Medium(),
                                 color = BRANDEIS_BLUE,
                                 maxLines = 1,
@@ -205,23 +184,18 @@ fun SyncedPatientCardItem(
                         Spacer(modifier = Modifier.height(8.dp))
                         PatientDetailRow(
                             label = stringResource(id = R.string.unique_id_label),
-                            value = patientData.identifierFirstRep?.value.takeUnless { it.isNullOrEmpty() }
-                                ?: stringResource(id = R.string.not_available),
+                            value = patient.uniqueId ?: stringResource(id = R.string.not_available),
                             valueLetterSpacing = 1.5.sp,
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         PatientDetailRow(
                             label = stringResource(id = R.string.visited),
-                            value = getRegistrationDateFromExtension(patient.patient),
+                            value = patient.visitedDateFormatted,
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         PatientDetailRow(
                             label = stringResource(id = R.string.phone_label),
-                            value = patientData.telecom
-                                ?.firstOrNull { it.system == ContactPoint.ContactPointSystem.PHONE }
-                                ?.value
-                                .takeUnless { it.isNullOrEmpty() }
-                                ?: stringResource(id = R.string.not_available),
+                            value = patient.phoneNumber ?: stringResource(id = R.string.not_available),
                             valueLetterSpacing = 1.5.sp,
                             trailingIcon = isSynced?.let { synced ->
                                 {

@@ -44,6 +44,7 @@ import com.google.android.fhir.FhirEngine
 import com.google.android.fhir.datacapture.extensions.asStringValue
 import com.google.android.fhir.db.ResourceNotFoundException
 import com.google.android.fhir.search.Order
+import com.google.android.fhir.search.Search
 import com.google.android.fhir.search.search
 import com.google.android.fhir.sync.SyncDataParams
 import com.google.gson.Gson
@@ -66,8 +67,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.hl7.fhir.r4.model.CodeableConcept
 import org.hl7.fhir.r4.model.Coding
+import org.hl7.fhir.r4.model.ContactPoint
 import org.hl7.fhir.r4.model.DocumentReference
 import org.hl7.fhir.r4.model.Encounter
+import org.hl7.fhir.r4.model.Enumerations
 import org.hl7.fhir.r4.model.Enumerations.DataType
 import org.hl7.fhir.r4.model.Media
 import org.hl7.fhir.r4.model.Meta
@@ -109,6 +112,7 @@ import org.smartregister.fhircore.engine.util.extension.isToday
 import org.smartregister.fhircore.engine.util.extension.logicalId
 import org.smartregister.fhircore.engine.util.extension.monthsPassed
 import org.smartregister.fhircore.engine.util.extension.valueToString
+import org.smartregister.fhircore.engine.util.extension.yearsPassed
 import org.smartregister.fhircore.quest.BuildConfig
 import org.smartregister.fhircore.quest.data.register.RegisterPagingSource
 import org.smartregister.fhircore.quest.data.register.model.RegisterPagingSourceState
@@ -120,6 +124,7 @@ import org.smartregister.fhircore.engine.util.FeatureFlagUtil
 import org.smartregister.fhircore.quest.util.DraftsUtils
 import org.smartregister.fhircore.quest.util.DraftsUtils.getAllDraftsJsonFromSharedPreferences
 import org.smartregister.fhircore.quest.util.DraftsUtils.parseDraftResponses
+import org.smartregister.fhircore.quest.util.OpensrpDateUtils
 import org.smartregister.fhircore.quest.util.OpensrpDateUtils.convertToDateStringToDate
 import org.smartregister.fhircore.quest.util.PostHogAnalytics
 import org.smartregister.fhircore.quest.util.TaskProgressState
@@ -140,6 +145,12 @@ import javax.inject.Inject
 
 /** Number of patients fetched for the register's quick first-paint preview (matches the home UI). */
 private const val PATIENT_PREVIEW_COUNT = 3
+
+/** Bounded window of recently updated patients fetched on home so registration-date sorting stays accurate without loading all 700+ patients. */
+private const val HOME_PATIENT_FETCH_WINDOW = 25
+
+/** Number of lightweight summaries fetched for immediate first paint on the See-All screen. */
+private const val SEE_ALL_PREVIEW_COUNT = 20
 
 /** Number of cases checked for sync status at a time - roughly what's visible on screen at once. */
 private const val VISIBLE_SYNC_STATUS_CHECK_COUNT = 5
@@ -207,6 +218,15 @@ constructor(
     private val _allPatientsStateFlow = MutableStateFlow<List<AllPatientsResourceData>>(emptyList())
     val allPatientsStateFlow: StateFlow<List<AllPatientsResourceData>> = _allPatientsStateFlow
 
+    private val _homePatientsStateFlow = MutableStateFlow<List<PatientSummary>>(emptyList())
+    val homePatientsStateFlow: StateFlow<List<PatientSummary>> = _homePatientsStateFlow
+
+    private val _totalPatientsCountStateFlow = MutableStateFlow(0)
+    val totalPatientsCountStateFlow: StateFlow<Int> = _totalPatientsCountStateFlow
+
+    private val _allPatientSummariesStateFlow = MutableStateFlow<List<PatientSummary>>(emptyList())
+    val allPatientSummariesStateFlow: StateFlow<List<PatientSummary>> = _allPatientSummariesStateFlow
+
     private val _homeScreenPatientsStateFlow = MutableStateFlow<List<AllPatientsResourceData>>(emptyList())
     val homeScreenPatientsStateFlow: StateFlow<List<AllPatientsResourceData>> = _homeScreenPatientsStateFlow
 
@@ -268,6 +288,14 @@ constructor(
     val foregroundSyncDialogState: StateFlow<ForegroundSyncDialogState> =
         _foregroundSyncDialogState
     private var foregroundSyncStatusRefreshJob: Job? = null
+    private var loadHomePatientsJob: Job? = null
+    private var getAllPatientsJob: Job? = null
+    private var refreshCaseSyncStatusJob: Job? = null
+    private var getAllDraftResponsesJob: Job? = null
+    private var getAllUnSyncedPatientsJob: Job? = null
+    private var getAllUnSyncedImagesJob: Job? = null
+    private var getAllSyncedPatientsJob: Job? = null
+    private val sharedGson by lazy { Gson() }
 
     /** Whether a sync worker is running right now, for the toolbar's active-sync indicator. */
     val isSyncRunning: StateFlow<Boolean> = AppSyncWorker.isSyncRunning
@@ -1237,14 +1265,17 @@ constructor(
         screenTitle: String,
         params: Array<ActionParameter>? = emptyArray(),
         clearCache: Boolean,
+        paginate: Boolean = true,
     ) {
         if (registerId.isNotEmpty()) {
             val paramsMap: Map<String, String> = params.toParamDataMap()
-            viewModelScope.launch(Dispatchers.IO) {
+            viewModelScope.launch(dispatcherProvider.io()) {
                 val currentRegisterConfiguration =
                     retrieveRegisterConfiguration(registerId, paramsMap)
 
-                paginateRegisterData(registerId, loadAll = false, clearCache = clearCache)
+                if (paginate) {
+                    paginateRegisterData(registerId, loadAll = false, clearCache = clearCache)
+                }
 
                 registerUiState.value =
                     RegisterUiState(
@@ -1335,18 +1366,75 @@ constructor(
         }
     }
 
+    fun cancelRegisterRefreshJobs() {
+        loadHomePatientsJob?.cancel()
+        getAllPatientsJob?.cancel()
+        getAllSyncedPatientsJob?.cancel()
+        refreshCaseSyncStatusJob?.cancel()
+        getAllDraftResponsesJob?.cancel()
+        getAllUnSyncedPatientsJob?.cancel()
+        getAllUnSyncedImagesJob?.cancel()
+    }
+
+    /**
+     * Loads only the top [PATIENT_PREVIEW_COUNT] patients as lightweight [PatientSummary] items and
+     * queries the total patient count via `fhirEngine.count`, avoiding deserializing all 700+ full
+     * HAPI [Patient] resources on the home screen.
+     */
+    fun loadHomePatients() {
+        loadHomePatientsJob?.cancel()
+        _isFetchingPatients.value = true
+        loadHomePatientsJob = viewModelScope.launch(dispatcherProvider.io()) {
+            try {
+                val userName = getUserName()
+                val totalCount =
+                    runCatching {
+                        fhirEngine.count(
+                            Search(type = ResourceType.Patient).apply {
+                                filter(
+                                    ReferenceClientParam("general-practitioner"),
+                                    { value = "Practitioner/$userName" },
+                                )
+                            },
+                        ).toInt()
+                    }.getOrNull()
+
+                val recentSummaries =
+                    fhirEngine.search<Patient> {
+                        filter(
+                            ReferenceClientParam("general-practitioner"),
+                            { value = "Practitioner/$userName" },
+                        )
+                        sort(StringClientParam(SyncDataParams.LAST_UPDATED_KEY), Order.DESCENDING)
+                        count = HOME_PATIENT_FETCH_WINDOW
+                    }
+                        .fastMap { it.resource.toPatientSummary() }
+                        .sortedByDescending { it.sortTimestampMs }
+
+                val topPatients = recentSummaries.take(PATIENT_PREVIEW_COUNT)
+                _homePatientsStateFlow.value = topPatients
+                _totalPatientsCountStateFlow.value = maxOf(totalCount ?: recentSummaries.size, topPatients.size)
+                _isFetchingPatients.value = false
+                refreshCaseSyncStatusForIds(topPatients.map { it.logicalId })
+            } finally {
+                if (loadHomePatientsJob === coroutineContext[Job]) {
+                    _isFetchingPatients.value = false
+                }
+            }
+        }
+    }
+
     fun getAllPatients() {
+        getAllPatientsJob?.cancel()
         _isFetching.value = true
         _isFetchingPatients.value = true
-        viewModelScope.launch(Dispatchers.IO) {
+        getAllPatientsJob = viewModelScope.launch(dispatcherProvider.io()) {
             try {
                 val userName = getUserName()
 
-                // Quick first paint: surface the most-recently-updated patients right away (cheap
-                // DB sort + limit, so we only deserialize a handful) so the user sees cases almost
-                // immediately instead of waiting for the full list to load and sort. Only done on a
-                // cold load (nothing shown yet) to avoid reordering data the user is already viewing.
-                if (_allPatientsStateFlow.value.isEmpty()) {
+                // Quick first paint: surface the most-recently-updated patients right away as
+                // lightweight summaries (cheap DB sort + limit) without retaining HAPI Patient graphs.
+                if (_allPatientSummariesStateFlow.value.isEmpty()) {
                     runCatching {
                         fhirEngine.search<Patient> {
                             filter(
@@ -1354,41 +1442,123 @@ constructor(
                                 { value = "Practitioner/$userName" },
                             )
                             sort(StringClientParam(SyncDataParams.LAST_UPDATED_KEY), Order.DESCENDING)
-                            count = PATIENT_PREVIEW_COUNT
-                        }.fastMap { it.resource.toResourceData() }
+                            count = SEE_ALL_PREVIEW_COUNT
+                        }.fastMap { it.resource.toPatientSummary() }
                     }
                         .onSuccess { preview ->
-                            if (preview.isNotEmpty() && _allPatientsStateFlow.value.isEmpty()) {
-                                _allPatientsStateFlow.value = preview
-                                // Cases are on screen now; drop the spinner without waiting for the
-                                // full list. The total count ("See N more") fills in once it lands.
+                            if (preview.isNotEmpty() && _allPatientSummariesStateFlow.value.isEmpty()) {
+                                _allPatientSummariesStateFlow.value = preview
                                 _isFetchingPatients.value = false
-                                refreshCaseSyncStatus(preview)
+                                _isFetching.value = false
+                                refreshCaseSyncStatusForIds(preview.map { it.logicalId })
                             }
                         }
                         .onFailure { Timber.e(it, "Quick patient preview failed") }
                 }
 
-                // Authoritative load: full list ordered by registration date (desc). The sort key is
-                // precomputed once per patient (decorate-sort-undecorate) so the date string is
-                // parsed O(N) times instead of O(N log N) during comparisons.
-                val patients = fhirEngine.search<Patient> {
+                // Authoritative load: project straight to PatientSummary so the full HAPI Patient
+                // objects can be GC'd immediately instead of remaining pinned in a StateFlow.
+                val summaries = fhirEngine.search<Patient> {
                     filter(ReferenceClientParam("general-practitioner"), { value = "Practitioner/$userName" })
                 }.fastMap {
-                    it.resource.toResourceData()
-                }
-                    .map { it to it.registrationDateSortKey() }
-                    .sortedByDescending { it.second }
-                    .fastMap { it.first }
+                    it.resource.toPatientSummary()
+                }.sortedByDescending { it.sortTimestampMs }
 
-                // Updating the state flow
-                _allPatientsStateFlow.value = patients
-                refreshCaseSyncStatus(patients)
+                _allPatientSummariesStateFlow.value = summaries
+                _totalPatientsCountStateFlow.value = summaries.size
+                refreshCaseSyncStatusForIds(summaries.map { it.logicalId })
             } finally {
-                _isFetching.value = false
-                _isFetchingPatients.value = false
+                if (getAllPatientsJob === coroutineContext[Job]) {
+                    _isFetching.value = false
+                    _isFetchingPatients.value = false
+                }
             }
         }
+    }
+
+    /**
+     * Checks whether each of the first [limit] patients in [patientIds] has its metadata and
+     * screening images fully synced to the server, and merges the results into
+     * [caseSyncStatusStateFlow]. Batch-fetches unsynced local changes and pending DocumentReferences
+     * once to avoid N+1 DB queries when everything is synced or when checking the full See-All list.
+     */
+    fun refreshCaseSyncStatusForIds(
+        patientIds: List<String>,
+        limit: Int = VISIBLE_SYNC_STATUS_CHECK_COUNT,
+    ) {
+        refreshCaseSyncStatusJob?.cancel()
+        refreshCaseSyncStatusJob = viewModelScope.launch(dispatcherProvider.io()) {
+            val toCheck = patientIds.take(limit)
+            if (toCheck.isEmpty()) return@launch
+
+            val localChanges =
+                runCatching { fhirEngine.getUnsyncedLocalChanges() }.getOrDefault(emptyList())
+            val unsyncedPatientIds = HashSet<String>()
+            val unsyncedQrIds = HashSet<String>()
+            localChanges.fastForEach { change ->
+                when {
+                    change.resourceType.equals(ResourceType.Patient.name, ignoreCase = true) ->
+                        unsyncedPatientIds.add(change.resourceId)
+                    change.resourceType.equals(ResourceType.QuestionnaireResponse.name, ignoreCase = true) ->
+                        unsyncedQrIds.add(change.resourceId)
+                }
+            }
+
+            val pendingDocRefIds =
+                runCatching {
+                    fhirEngine.search<DocumentReference> {}.mapTo(HashSet()) { it.resource.logicalId }
+                }.getOrDefault(emptySet())
+
+            val statuses =
+                if (unsyncedQrIds.isEmpty() && pendingDocRefIds.isEmpty()) {
+                    toCheck.associateWith { id -> id !in unsyncedPatientIds }
+                } else {
+                    toCheck.associateWith { patientId ->
+                        if (patientId in unsyncedPatientIds) {
+                            false
+                        } else {
+                            isCaseResponsesSynced(patientId, unsyncedQrIds, pendingDocRefIds)
+                        }
+                    }
+                }
+            _caseSyncStatusStateFlow.value = _caseSyncStatusStateFlow.value + statuses
+        }
+    }
+
+    private suspend fun isCaseResponsesSynced(
+        patientId: String,
+        unsyncedQrIds: Set<String>,
+        pendingDocRefIds: Set<String>,
+    ): Boolean {
+        val relatedResponses = runCatching {
+            fhirEngine.search<QuestionnaireResponse> {
+                filter(ReferenceClientParam("subject"), { value = "Patient/$patientId" })
+            }.fastMap { it.resource }
+        }.getOrDefault(emptyList())
+
+        relatedResponses.forEach { response ->
+            if (response.logicalId in unsyncedQrIds) return false
+            if (pendingDocRefIds.isNotEmpty() && hasPendingDocumentReference(response, pendingDocRefIds)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun hasPendingDocumentReference(
+        response: QuestionnaireResponse,
+        pendingDocRefIds: Set<String>,
+    ): Boolean {
+        val documentReferenceIds = response.item
+            .filter { it.linkId == QuestionnaireViewModel.SCREENING_GROUP_LINK_ID }
+            .flatMap { it.item }
+            .filter { it.linkId == QuestionnaireViewModel.PATIENT_SCREENING_IMAGE_GROUP_LINK_ID }
+            .flatMap { it.item }
+            .flatMap { it.answer }
+            .filter { it.hasValueAttachment() }
+            .mapNotNull { extractDocumentReferenceIdFromUrl(it.valueAttachment.url) }
+
+        return documentReferenceIds.any { it in pendingDocRefIds }
     }
 
     /**
@@ -1403,7 +1573,8 @@ constructor(
         patients: List<AllPatientsResourceData> = _allPatientsStateFlow.value,
         limit: Int = VISIBLE_SYNC_STATUS_CHECK_COUNT,
     ) {
-        viewModelScope.launch(Dispatchers.IO) {
+        refreshCaseSyncStatusJob?.cancel()
+        refreshCaseSyncStatusJob = viewModelScope.launch(dispatcherProvider.io()) {
             val toCheck = patients
                 .asSequence()
                 .filter { it.resourceType == AllPatientsResourceType.Patient }
@@ -1466,7 +1637,7 @@ constructor(
      */
     private fun extractDocumentReferenceIdFromUrl(url: String?): String? {
         if (url == null) return null
-        return Regex("DocumentReference/([^/]+)/").find(url)?.groupValues?.get(1)
+        return DOCUMENT_REFERENCE_ID_REGEX.find(url)?.groupValues?.get(1)
     }
 
     /**
@@ -1488,24 +1659,30 @@ constructor(
 
     //TODO: check the error java.lang.NullPointerException: null cannot be cast to non-null type kotlin.collections.Map<*, *>
     fun getAllSyncedPatients() {
+        getAllSyncedPatientsJob?.cancel()
         _isFetching.value = true
-        viewModelScope.launch(Dispatchers.IO) {
-            val userName = getUserName()
+        getAllSyncedPatientsJob = viewModelScope.launch(dispatcherProvider.io()) {
+            try {
+                val userName = getUserName()
 
-            // Fetching patients
-            // Fetching unsynced patients
-            val unsyncedPatients = mutableListOf<AllPatientsResourceData>()
-            val data = fhirEngine.getUnsyncedLocalChanges()
-            data.fastForEach { localChange ->
-                val patient = parsePatientJson(localChange.payload)
-                patient?.let {
+                // Fetching patients
+                // Fetching unsynced patients
+                val unsyncedPatients = mutableListOf<AllPatientsResourceData>()
+                val data = fhirEngine.getUnsyncedLocalChanges()
+                data.fastForEach { localChange ->
+                    if (
+                        localChange.resourceType.isNotBlank() &&
+                            !localChange.resourceType.equals(ResourceType.Patient.name, ignoreCase = true)
+                    ) {
+                        return@fastForEach
+                    }
+                    val patient = parsePatientJson(localChange.payload)
                     patient?.let {
-                        if (patient.name.isNotEmpty()) {
+                        if (it.name.isNotEmpty()) {
                             unsyncedPatients.add(it.toResourceData())
                         }
                     }
                 }
-            }
 //            data.forEach { localChange ->
 //                try {
 //                    val fhirContext = FhirContext.forR4()
@@ -1536,73 +1713,89 @@ constructor(
 //            }
 
 
-            val patients = fhirEngine.search<Patient> {
-                filter(ReferenceClientParam("general-practitioner"), { value = "Practitioner/$userName" })
-            }.fastMap {
-                it.resource.toResourceData()
-            }
+                val patients = fhirEngine.search<Patient> {
+                    filter(ReferenceClientParam("general-practitioner"), { value = "Practitioner/$userName" })
+                }.fastMap {
+                    it.resource.toResourceData()
+                }
 
-            //Removing the unsynced Patient present in the patientsList
-            val filteredPatients = patients.filterNot { patient ->
-                unsyncedPatients.any { unsyncedPatient ->
-                    patient.patient?.logicalId == unsyncedPatient.patient2?.id
+                //Removing the unsynced Patient present in the patientsList
+                val filteredPatients = patients.filterNot { patient ->
+                    unsyncedPatients.any { unsyncedPatient ->
+                        patient.patient?.logicalId == unsyncedPatient.patient2?.id
+                    }
+                }.sortedByDescending {
+                    val extension = it?.patient?.extension?.find {
+                        it.url?.substringAfterLast("/").equals("patient-registraion-date")
+                    }
+                    if (extension != null && extension.value?.asStringValue()?.isNotEmpty() == true) {
+                        val date = convertToDateStringToDate(extension.value?.asStringValue())
+                        date ?: it.meta.lastUpdated
+                    } else {
+                        it.meta.lastUpdated
+                    }
                 }
-            }.sortedByDescending {
-                val extension = it?.patient?.extension?.find {
-                    it.url?.substringAfterLast("/").equals("patient-registraion-date")
-                }
-                if (extension != null && extension.value?.asStringValue()?.isNotEmpty() == true) {
-                    val date = convertToDateStringToDate(extension.value?.asStringValue())
-                    date ?: it.meta.lastUpdated
-                } else {
-                    it.meta.lastUpdated
+
+                _allSyncedPatientsStateFlow.value = filteredPatients
+            } finally {
+                if (getAllSyncedPatientsJob === coroutineContext[Job]) {
+                    _isFetching.value = false
                 }
             }
-
-            _allSyncedPatientsStateFlow.value = filteredPatients
-            _isFetching.value = false
         }
     }
 
     fun getAllDraftResponses() {
-        viewModelScope.launch(dispatcherProvider.io()) {
+        getAllDraftResponsesJob?.cancel()
+        getAllDraftResponsesJob = viewModelScope.launch(dispatcherProvider.io()) {
             _isFetching.value = true
-            val allResponses = mutableListOf<QuestionnaireResponse>()
             try {
-                val parser = FhirContext.forR4Cached().newJsonParser()
-                val draftResponsesJson =
-                    getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper)
-                if (!draftResponsesJson.isNullOrEmpty()) {
-                    val allDrafts = parseDraftResponses(parser, draftResponsesJson)
-                    allDrafts?.entry?.fastForEach {
-                        allResponses.add(it.resource as QuestionnaireResponse)
+                val allResponses = mutableListOf<QuestionnaireResponse>()
+                try {
+                    val parser = FhirContext.forR4Cached().newJsonParser()
+                    val draftResponsesJson =
+                        getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper)
+                    if (!draftResponsesJson.isNullOrEmpty()) {
+                        val allDrafts = parseDraftResponses(parser, draftResponsesJson)
+                        allDrafts?.entry?.fastForEach {
+                            allResponses.add(it.resource as QuestionnaireResponse)
+                        }
                     }
+                } catch (exception: Exception) {
+                    Timber.e(exception, "An error occurred while getting all drafts")
                 }
-            } catch (exception: Exception) {
-                Timber.e(exception, "An error occurred while getting all drafts")
-            }
 
-            val userName = getUserName()
-            val responses = fhirEngine.search<QuestionnaireResponse> {
-                filter(TokenClientParam("status"), { value = of(QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS.toCode()) })
-                filter(ReferenceClientParam("author"), { value = "Practitioner/$userName" })
-            }.fastMap {
-                it.resource
-            }
+                val userName = getUserName()
+                val responses = fhirEngine.search<QuestionnaireResponse> {
+                    filter(TokenClientParam("status"), { value = of(QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS.toCode()) })
+                    filter(ReferenceClientParam("author"), { value = "Practitioner/$userName" })
+                }.fastMap {
+                    it.resource
+                }
 
-            _allSavedDraftResponseStateFlow.value =
-                (allResponses + responses)
-                    .distinctBy {
-                        it.id?.extractLogicalIdUuid()?.takeIf { id -> id.isNotBlank() } ?: it.id
-                    }
-                    .sortedByDescending { it.meta?.lastUpdated }
-            _isFetching.value = false
+                _allSavedDraftResponseStateFlow.value =
+                    (allResponses + responses)
+                        .distinctBy {
+                            it.id?.extractLogicalIdUuid()?.takeIf { id -> id.isNotBlank() } ?: it.id
+                        }
+                        .sortedByDescending { it.meta?.lastUpdated }
+            } finally {
+                if (getAllDraftResponsesJob === coroutineContext[Job]) {
+                    _isFetching.value = false
+                }
+            }
         }
     }
 
     private suspend fun loadAllUnSyncedPatients(): List<Patient2> {
         val patients = mutableListOf<Patient2>()
         fhirEngine.getUnsyncedLocalChanges().forEach { localChange ->
+            if (
+                localChange.resourceType.isNotBlank() &&
+                    !localChange.resourceType.equals(ResourceType.Patient.name, ignoreCase = true)
+            ) {
+                return@forEach
+            }
             val patient = parsePatientJson(localChange.payload)
             patient?.let {
                 if (patient.name.isNotEmpty()) {
@@ -1620,13 +1813,15 @@ constructor(
             .count { it.resource.description != DocumentReferenceCaseType.DRAFT.name }
 
     fun getAllUnSyncedPatients() {
-        viewModelScope.launch(dispatcherProvider.io()) {
+        getAllUnSyncedPatientsJob?.cancel()
+        getAllUnSyncedPatientsJob = viewModelScope.launch(dispatcherProvider.io()) {
             _allUnSyncedStateFlow.value = loadAllUnSyncedPatients()
         }
     }
 
     fun getAllUnSyncedPatientsImages() {
-        viewModelScope.launch(dispatcherProvider.io()) {
+        getAllUnSyncedImagesJob?.cancel()
+        getAllUnSyncedImagesJob = viewModelScope.launch(dispatcherProvider.io()) {
             _allUnSyncedImages.value = loadAllUnSyncedImagesCount()
         }
     }
@@ -1769,6 +1964,7 @@ constructor(
     }
 
     companion object {
+        private val DOCUMENT_REFERENCE_ID_REGEX = Regex("DocumentReference/([^/]+)/")
         /**
          * Id of the draft most recently opened for editing, so it can be purged once its case is
          * submitted — see [purgeSubmittedDraft].
@@ -1926,90 +2122,38 @@ constructor(
 
     }
 
-    private fun parsePatientJson(json: String): Patient2? {
-        if (!isResourceTypePatient(json)) return null
-        val gson = Gson()
-        try {
-            val patientData = gson.fromJson(json, Map::class.java)
-
-            var name: String? = ""
-            if (patientData.keys.contains("name")) {
-                val patientDataName = patientData["name"]
-                if (patientDataName != null) {
-                    val nameList = patientDataName as? List<*>?
-                    name = if (nameList != null && nameList.isNotEmpty()) {
-                        val firstName = (nameList[0] as? Map<*, *>)?.get("given") as? List<*>?
-                        if (firstName != null && firstName.isNotEmpty()) {
-                            firstName[0] as String
-                        } else {
-                            null
-                        }
-                    } else {
-                        null
-                    }
-                }
-            } else {
+    internal fun parsePatientJson(json: String): Patient2? {
+        if (json.isBlank()) return null
+        return try {
+            val jsonObject = JSONObject(json)
+            if (!jsonObject.optString("resourceType").equals("Patient", ignoreCase = true)) {
                 return null
             }
+            if (!jsonObject.has("name")) return null
 
-            val id = patientData["id"] as? String? ?: ""
-            val lastUpdated =
-                (patientData["meta"] as? Map<*, *>)?.get("lastUpdated") as? String? ?: ""
-            val gender = patientData["gender"] as? String?
-            val telecomData = patientData["telecom"] as? List<*>?
-            val mobile = (telecomData?.get(0) as? Map<*, *>)?.get("value").toString() ?: ""
+            val givenArray = jsonObject.optJSONArray("name")?.optJSONObject(0)?.optJSONArray("given")
+            val name =
+                if (givenArray != null && givenArray.length() > 0 && !givenArray.isNull(0)) {
+                    givenArray.optString(0, "")
+                } else {
+                    ""
+                }
 
-            return Patient2(id = id, name ?: "", lastUpdated = lastUpdated, gender ?: "", mobile, 0)
+            val id = jsonObject.optString("id", "")
+            val lastUpdated = jsonObject.optJSONObject("meta")?.optString("lastUpdated", "") ?: ""
+            val gender = jsonObject.optString("gender", "")
+            val mobile = jsonObject.optJSONArray("telecom")?.optJSONObject(0)?.optString("value", "") ?: ""
+
+            Patient2(id = id, name = name, lastUpdated = lastUpdated, gender = gender, primaryContact = mobile, age = 0)
         } catch (e: Exception) {
-            e.printStackTrace()
-            return null
-        }
-    }
-
-    private fun isResourceTypePatient(jsonString: String): Boolean {
-        if (jsonString.isEmpty() || !isJsonObject(jsonString)) return false
-        var jsonObject: JSONObject? = null
-        try {
-            jsonObject = JSONObject(jsonString)
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        return jsonString.isNotEmpty() && jsonObject?.optString("resourceType")
-            .equals("Patient", true)
-    }
-
-    private fun isResourceType(jsonString: String): Boolean {
-        if (jsonString.isEmpty() || !isJsonObject(jsonString)) return false
-        var jsonObject: JSONObject? = null
-        try {
-            jsonObject = JSONObject(jsonString)
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        return jsonString.isNotEmpty() &&
-                (jsonObject?.optString("resourceType").equals("Patient", true) ||
-                jsonObject?.optString("resourceType").equals("Encounter", true) ||
-                jsonObject?.optString("resourceType").equals("Media", true) ||
-                jsonObject?.optString("resourceType").equals("QuestionnaireResponse", true)
-                )
-    }
-
-    private fun isJsonObject(jsonString: String): Boolean {
-        if (jsonString.isEmpty() || jsonString.isBlank()) {
-            return false // Not a valid JSON object
-        }
-        try {
-            JSONObject(jsonString)
-            return true // Valid JSONObject
-        } catch (e: JSONException) {
-            return false // Not a valid JSONObject
+            Timber.d(e, "Failed to parse Patient local change JSON")
+            null
         }
     }
 
     fun parseQuestionnaireResponseJson(json: String): DraftPatient? {
-        val gson = Gson()
         try {
-            val patientData = gson.fromJson(json, Map::class.java)
+            val patientData = sharedGson.fromJson(json, Map::class.java)
 
             val nameList = patientData["name"] as List<*>?
             val name = if (nameList != null && nameList.isNotEmpty()) {
@@ -2031,6 +2175,45 @@ constructor(
             e.printStackTrace()
             return null
         }
+    }
+
+    internal fun Patient.toPatientSummary(): PatientSummary {
+        val regExtension = extension.find {
+            it.url?.substringAfterLast("/").equals("patient-registraion-date")
+        }
+        val regDateValue = regExtension?.value?.asStringValue()?.takeIf { it.isNotEmpty() }
+        val regDate = regDateValue?.let { convertToDateStringToDate(it) }
+        val visitedFormatted = regDate?.let { OpensrpDateUtils.convertToDate(it) }.orEmpty()
+        val sortTimestampMs = regDate?.time ?: meta?.lastUpdated?.time ?: 0L
+
+        val isFemale = hasGender() && gender == Enumerations.AdministrativeGender.FEMALE
+        val genderLetter = if (hasGender() && gender != Enumerations.AdministrativeGender.NULL) {
+            gender.name.first().toString()
+        } else {
+            null
+        }
+        val ageYears = if (hasBirthDate()) {
+            birthDate.yearsPassed().toString()
+        } else {
+            null
+        }
+        val uniqueId = identifierFirstRep?.value.takeUnless { it.isNullOrEmpty() }
+        val phoneNumber = telecom
+            ?.firstOrNull { it.system == ContactPoint.ContactPointSystem.PHONE }
+            ?.value
+            .takeUnless { it.isNullOrEmpty() }
+
+        return PatientSummary(
+            logicalId = logicalId,
+            fullName = nameFirstRep?.nameAsSingleString.orEmpty(),
+            isFemale = isFemale,
+            genderLetter = genderLetter,
+            ageYears = ageYears,
+            uniqueId = uniqueId,
+            visitedDateFormatted = visitedFormatted,
+            phoneNumber = phoneNumber,
+            sortTimestampMs = sortTimestampMs,
+        )
     }
 
     // Helper function to convert Patient to ResourceData
@@ -2095,6 +2278,19 @@ constructor(
      */
     fun getDisplayUserName(): String =
         secureSharedPreference.retrieveSessionUsername().orEmpty()
+
+    // Lightweight summary for Home and See-All lists so full HAPI Patient graphs are never retained.
+    data class PatientSummary(
+        val logicalId: String,
+        val fullName: String,
+        val isFemale: Boolean,
+        val genderLetter: String?,
+        val ageYears: String?,
+        val uniqueId: String?,
+        val visitedDateFormatted: String,
+        val phoneNumber: String?,
+        val sortTimestampMs: Long,
+    )
 
     // ResourceData class with all three types and meta information
     data class AllPatientsResourceData(

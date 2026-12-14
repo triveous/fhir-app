@@ -647,7 +647,12 @@ constructor(
       // local change, so on an offline device this is a no-op by design: SyncBroadcaster skips the
       // request rather than running a sync that can only fail, and the connectivity-constrained
       // periodic worker uploads it once the device is back online.
-      syncBroadcaster.runOneTimeSync()
+      //
+      // requestOneTimeSync returns at once and forwards the sync status from a process-wide scope.
+      // Awaiting runOneTimeSync here kept this coroutine (launched with its own Job so the save
+      // survives the screen closing) alive until the sync ended, holding `context`, the
+      // QuestionnaireActivity, after the screen had closed.
+      syncBroadcaster.requestOneTimeSync()
      } catch (exception: Exception) {
        // Resources may have been partially saved at this point, so the submission latch stays
        // set: retrying could register the case twice. Surface the failure instead of leaving
@@ -1933,7 +1938,7 @@ constructor(
         qr.addExtension(REFER_CASE_URL, BooleanType(true))
         fhirEngine.update(qr)
         // Skipped when offline; the referral is queued as a local change and rides the next sync.
-        syncBroadcaster.runOneTimeSync()
+        syncBroadcaster.requestOneTimeSync()
       } catch (e: Exception) {
         Timber.e(e, "Error updating QuestionnaireResponse with refer case")
       }

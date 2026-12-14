@@ -20,3 +20,6 @@ quest/src/main/java/org/smartregister/fhircore/quest/camerax/CaptureOrientationT
 quest/src/main/java/org/smartregister/fhircore/quest/camerax/CanonicalPhotoOrientation.kt
 quest/src/test/java/org/smartregister/fhircore/quest/camerax/CaptureOrientationTrackerTest.kt
 quest/src/test/java/org/smartregister/fhircore/quest/camerax/CanonicalPhotoOrientationTest.kt
+
+# One-time sync status termination (memory leak fix)
+engine/src/test/java/org/smartregister/fhircore/engine/sync/OneTimeSyncStatusTerminationTest.kt

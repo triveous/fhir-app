@@ -378,6 +378,37 @@ class FeatureFlagUtilTest {
     Assert.assertEquals(AiModelConfig("oral-3class-v1"), featureFlagUtil.getAiModelConfig())
   }
 
+  @Test
+  fun testApplyAndPersistSkipsRedundantPreferenceWritesWhenUnchanged() = runTest {
+    val firstBasic = featureFlagsBasic(true)
+    val updatedBasic =
+      appUpdateBasic(minSupported = 60, latest = 64, versionName = "AA_v1.8.1").apply {
+        addExtension().apply {
+          url = FeatureFlagUtil.AI_INFERENCE_ENABLED_URL
+          setValue(BooleanType(false))
+        }
+      }
+    coEvery { fhirEngine.get<Basic>(featureFlagsResourceId) } returnsMany
+      listOf(firstBasic, firstBasic, updatedBasic)
+
+    Assert.assertTrue(featureFlagUtil.isAiInferenceEnabled())
+    Assert.assertTrue(featureFlagUtil.isAiInferenceEnabled())
+    verify(exactly = 1) {
+      sharedPreferencesHelper.saveLastKnownFeatureFlags(featureFlagsResourceId, any())
+    }
+    verify(exactly = 1) {
+      sharedPreferencesHelper.saveLastKnownAppUpdateConfig(featureFlagsResourceId, any())
+    }
+
+    Assert.assertFalse(featureFlagUtil.isAiInferenceEnabled())
+    verify(exactly = 2) {
+      sharedPreferencesHelper.saveLastKnownFeatureFlags(featureFlagsResourceId, any())
+    }
+    verify(exactly = 2) {
+      sharedPreferencesHelper.saveLastKnownAppUpdateConfig(featureFlagsResourceId, any())
+    }
+  }
+
   private fun aiModelBasic(modelId: String, rule: String? = null, members: String? = null): Basic =
     featureFlagsBasic(true).apply {
       addExtension().apply {

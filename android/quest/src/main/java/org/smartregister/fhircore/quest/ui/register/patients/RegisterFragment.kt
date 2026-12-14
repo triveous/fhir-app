@@ -111,6 +111,7 @@ class RegisterFragment : Fragment(), OnSyncListener {
           screenTitle = screenTitle,
           params = params,
           clearCache = false,
+          paginate = false,
         )
       }
     }
@@ -193,11 +194,10 @@ class RegisterFragment : Fragment(), OnSyncListener {
     hasShownSyncCompleted = false
     hasShownSyncing = false
 
-    registerViewModel.getAllPatients()
+    registerViewModel.loadHomePatients()
     // getAllSyncedPatients() is intentionally not called here: the home register does not display
-    // allSyncedPatientsStateFlow (only ViewAllPatientsScreen does, via its own fragment-scoped
-    // ViewModel instance). It is a heavy loader (getUnsyncedLocalChanges() + full patient parse),
-    // so skipping it cuts DB/IO contention and lets getAllPatients() finish sooner.
+    // allSyncedPatientsStateFlow, and loadHomePatients() fetches only the visible summary cards
+    // plus a count query instead of deserializing all 700+ full Patient resources.
     registerViewModel.getAllDraftResponses()
     registerViewModel.getAllUnSyncedPatients()
     registerViewModel.getAllUnSyncedPatientsImages()
@@ -215,6 +215,7 @@ class RegisterFragment : Fragment(), OnSyncListener {
 
   override fun onStop() {
     super.onStop()
+    registerViewModel.cancelRegisterRefreshJobs()
     registerViewModel.searchText.value = "" // Clear the search term
   }
 
@@ -293,7 +294,7 @@ class RegisterFragment : Fragment(), OnSyncListener {
             )
           }
           delay(200)
-          registerViewModel.getAllPatients()
+          registerViewModel.loadHomePatients()
           // getAllSyncedPatients() skipped: not displayed on the home register (see onResume).
           registerViewModel.getAllDraftResponses()
           registerViewModel.getAllUnSyncedPatients()
@@ -342,6 +343,7 @@ class RegisterFragment : Fragment(), OnSyncListener {
           screenTitle = screenTitle,
           params = params,
           clearCache = false,
+          paginate = false,
         )
       }
     }

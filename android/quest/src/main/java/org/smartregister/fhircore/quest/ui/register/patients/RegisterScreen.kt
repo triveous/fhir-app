@@ -79,7 +79,6 @@ import org.smartregister.fhircore.engine.ui.theme.LightColors
 import org.smartregister.fhircore.engine.ui.theme.SearchHeaderColor
 import org.smartregister.fhircore.engine.util.extension.encodeResourceToString
 import org.smartregister.fhircore.engine.util.extension.isDeviceOnline
-import org.smartregister.fhircore.engine.util.extension.logicalId
 import org.smartregister.fhircore.quest.theme.Colors.ANTI_FLASH_WHITE
 import org.smartregister.fhircore.quest.theme.Colors.BRANDEIS_BLUE
 import org.smartregister.fhircore.quest.theme.Colors.CRAYOLA_LIGHT
@@ -343,7 +342,8 @@ private fun RegisterContent(
     onDismissSoftUpdate: () -> Unit,
     onOpenRegistrationForm: (QuestionnaireResponse?) -> Unit,
 ) {
-    val allSyncedPatients by viewModel.allPatientsStateFlow.collectAsState()
+    val homePatients by viewModel.homePatientsStateFlow.collectAsState()
+    val totalPatientsCount by viewModel.totalPatientsCountStateFlow.collectAsState()
     val caseSyncStatus by viewModel.caseSyncStatusStateFlow.collectAsState()
     val savedRes by viewModel.allSavedDraftResponse.collectAsState()
     val isFetching by viewModel.isFetchingPatients.collectAsState()
@@ -374,7 +374,7 @@ private fun RegisterContent(
         // weight(1f) keeps the register's height bounded now that the card sits above it — the
         // populated view hosts a LazyColumn, which cannot measure against an infinite main axis.
         Box(modifier = Modifier.weight(1f)) {
-            if (allSyncedPatients.isEmpty() && savedRes.isEmpty()) {
+            if (homePatients.isEmpty() && totalPatientsCount == 0 && savedRes.isEmpty()) {
                 EmptyRegisterView(
                     modifier = modifier,
                     noResultConfig = noResultConfig,
@@ -388,7 +388,8 @@ private fun RegisterContent(
                     noResultConfig = noResultConfig,
                     navController = navController,
                     registerUiState = registerUiState,
-                    allSyncedPatients = allSyncedPatients,
+                    homePatients = homePatients,
+                    totalPatientsCount = totalPatientsCount,
                     caseSyncStatus = caseSyncStatus,
                     savedRes = savedRes,
                     isLoadingCases = isLoadingCases,
@@ -491,7 +492,8 @@ private fun PopulatedRegisterView(
     noResultConfig: NoResultsConfig,
     navController: NavController,
     registerUiState: RegisterUiState,
-    allSyncedPatients: List<RegisterViewModel.AllPatientsResourceData>,
+    homePatients: List<RegisterViewModel.PatientSummary>,
+    totalPatientsCount: Int,
     caseSyncStatus: Map<String, Boolean>,
     savedRes: List<QuestionnaireResponse>,
     isLoadingCases: Boolean,
@@ -542,8 +544,8 @@ private fun PopulatedRegisterView(
                             )
                             ShowAllPatients(
                                 modifier = modifier,
-                                patients = allSyncedPatients.take(MAX_VISIBLE_ITEMS),
-                                allPatientsSize = allSyncedPatients.size,
+                                patients = homePatients.take(MAX_VISIBLE_ITEMS),
+                                allPatientsSize = maxOf(totalPatientsCount, homePatients.size),
                                 isLoadingCases = isLoadingCases,
                                 caseSyncStatus = caseSyncStatus,
                             )
@@ -681,7 +683,7 @@ private fun DraftsListSection(
 @Composable
 private fun ShowAllPatients(
     modifier: Modifier,
-    patients: List<RegisterViewModel.AllPatientsResourceData>,
+    patients: List<RegisterViewModel.PatientSummary>,
     allPatientsSize: Int,
     isLoadingCases: Boolean,
     caseSyncStatus: Map<String, Boolean>,
@@ -717,7 +719,7 @@ private fun ShowAllPatients(
 @Composable
 private fun PatientsListSection(
     modifier: Modifier,
-    patients: List<RegisterViewModel.AllPatientsResourceData>,
+    patients: List<RegisterViewModel.PatientSummary>,
     allPatientsSize: Int,
     caseSyncStatus: Map<String, Boolean>,
 ) {
@@ -734,16 +736,11 @@ private fun PatientsListSection(
                 .background(ANTI_FLASH_WHITE)
                 .height(300.dp),
         ) {
-            items(patients) { patient ->
-                if (patient.resourceType == RegisterViewModel.AllPatientsResourceType.Patient) {
-                    patient.patient?.let { patientData ->
-                        SyncedPatientCardItem(
-                            patientData = patientData,
-                            patient = patient,
-                            isSynced = caseSyncStatus[patientData.logicalId],
-                        )
-                    }
-                }
+            items(patients, key = { it.logicalId }) { patient ->
+                SyncedPatientCardItem(
+                    patient = patient,
+                    isSynced = caseSyncStatus[patient.logicalId],
+                )
             }
         }
 

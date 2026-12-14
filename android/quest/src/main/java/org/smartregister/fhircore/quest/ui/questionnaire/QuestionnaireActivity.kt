@@ -82,6 +82,7 @@ import org.smartregister.fhircore.quest.util.ResourceUtils
 import org.smartregister.fhircore.engine.util.FeatureFlagUtil
 import org.smartregister.fhircore.quest.ml.AiModelSelection
 import org.smartregister.fhircore.quest.ml.AiModelSelector
+import org.smartregister.fhircore.quest.ml.PyTorchModelPrewarmer
 import org.smartregister.fhircore.quest.util.PostHogAnalytics
 import org.smartregister.fhircore.quest.util.ScreeningTimer
 import timber.log.Timber
@@ -99,6 +100,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
   @Inject lateinit var dispatcherProvider: DispatcherProvider
   @Inject lateinit var featureFlagUtil: FeatureFlagUtil
   @Inject lateinit var aiModelSelector: AiModelSelector
+  @Inject lateinit var pyTorchModelPrewarmer: PyTorchModelPrewarmer
   val viewModel by viewModels<QuestionnaireViewModel>()
   private lateinit var questionnaireConfig: QuestionnaireConfig
   private lateinit var actionParameters: ArrayList<ActionParameter>
@@ -264,6 +266,12 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
 
     if (viewModel.screeningId == null && isFreshRegistrationQuestionnaire()) {
       viewModel.screeningId = ScreeningTimer.start(DeviceMetrics.batteryPct(this))
+    }
+    if (!questionnaireConfig.isReadOnly()) {
+      // Ensure `.pt` assets are extracted to disk while the form is filled (0 MB native RAM).
+      lifecycleScope.launch(dispatcherProvider.io()) {
+        pyTorchModelPrewarmer.prewarmIfPyTorchSelected()
+      }
     }
 
     // Set up the toolbar before anything that can suspend or bail out, so the screen never shows the

@@ -102,6 +102,7 @@ class ViewAllPatientsFragment : Fragment(), OnSyncListener {
         registerId = registerId,
         screenTitle = "screenTitle",
         clearCache = false,
+        paginate = false,
       )
     }
 
@@ -244,17 +245,17 @@ class ViewAllPatientsFragment : Fragment(), OnSyncListener {
   override fun onResume() {
     super.onResume()
     if (!appMainViewModel.isApplicationConfigurationLoaded()) return
-    registerViewModel.getAllPatients()
-    registerViewModel.getAllSyncedPatients()
-    registerViewModel.getAllDraftResponses()
-    registerViewModel.getAllUnSyncedPatients()
-    //registerViewModel.getFilteredTasks(FilterType.URGENT_REFERRAL, taskStatus, taskPriority)
+    if (from.contains(FilterType.DRAFTS.name, true)) {
+      registerViewModel.getAllDraftResponses()
+    } else {
+      registerViewModel.getAllPatients()
+    }
     syncListenerManager.registerSyncListener(this, lifecycle)
   }
 
   override fun onStop() {
     super.onStop()
-    //tasksViewModel.searchText.value = "" // Clear the search term
+    registerViewModel.cancelRegisterRefreshJobs()
   }
 
   override fun onSync(syncJobStatus: CurrentSyncJobStatus) {

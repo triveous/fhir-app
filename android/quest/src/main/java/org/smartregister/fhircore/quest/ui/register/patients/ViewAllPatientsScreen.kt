@@ -67,7 +67,6 @@ import androidx.compose.ui.unit.sp
 import org.hl7.fhir.r4.model.QuestionnaireResponse
 import org.smartregister.fhircore.engine.domain.model.ToolBarHomeNavigation
 import org.smartregister.fhircore.engine.ui.theme.LightColors
-import org.smartregister.fhircore.engine.util.extension.logicalId
 import org.smartregister.fhircore.quest.R
 import org.smartregister.fhircore.quest.theme.Colors
 import org.smartregister.fhircore.quest.theme.Colors.ANTI_FLASH_WHITE
@@ -183,21 +182,17 @@ fun ViewAllPatientsScreen(
                     }
                 }
 
-                val filteredTasks by viewModel.filteredTasksStateFlow.collectAsState()
-                val allLatestTasksStateFlow by viewModel.allLatestTasksStateFlow.collectAsState()
-                val allSyncedAndUnsyncedPatients by viewModel.allPatientsStateFlow.collectAsState()
-                val allSyncedPatients by viewModel.allSyncedPatientsStateFlow.collectAsState()
+                val allPatientSummaries by viewModel.allPatientSummariesStateFlow.collectAsState()
                 val caseSyncStatus by viewModel.caseSyncStatusStateFlow.collectAsState()
                 val savedRes by viewModel.allSavedDraftResponse.collectAsState()
-                val unSynced by viewModel.allUnSyncedStateFlow.collectAsState()
                 val isFetching by viewModel.isFetching.collectAsState()
 
                 // Unlike the compact home register (which only ever checks a handful of visible
                 // cards), this screen lists every case, so every row needs an accurate badge.
-                LaunchedEffect(allSyncedAndUnsyncedPatients) {
-                    viewModel.refreshCaseSyncStatus(
-                        patients = allSyncedAndUnsyncedPatients,
-                        limit = allSyncedAndUnsyncedPatients.size,
+                LaunchedEffect(allPatientSummaries) {
+                    viewModel.refreshCaseSyncStatusForIds(
+                        patientIds = allPatientSummaries.map { it.logicalId },
+                        limit = allPatientSummaries.size,
                     )
                 }
 
@@ -208,13 +203,6 @@ fun ViewAllPatientsScreen(
                         .fillMaxWidth()
                 ) {
 
-                    LaunchedEffect(key1 = selectedFilter, key2 = allLatestTasksStateFlow) {
-                        viewModel.getAllPatients()
-                        viewModel.getAllSyncedPatients()
-                        viewModel.getAllDraftResponses()
-                        viewModel.getAllUnSyncedPatients()
-                    }
-
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -223,9 +211,6 @@ fun ViewAllPatientsScreen(
                             FilterRow(selectedFilter) { filter ->
                                 selectedFilter = filter
                                 viewModel.getAllPatients()
-                                viewModel.getAllSyncedPatients()
-                                viewModel.getAllDraftResponses()
-                                viewModel.getAllUnSyncedPatients()
                             }
                         }
                     }
@@ -272,30 +257,24 @@ fun ViewAllPatientsScreen(
                             FilterType.ALL_PATIENTS -> {
                                 submissions = stringResource(
                                     id = R.string.total_submissions,
-                                    allSyncedAndUnsyncedPatients.size.toString()
+                                    allPatientSummaries.size.toString()
                                 )
 
                                 LazyColumn(
                                     modifier = modifier
                                         .background(ANTI_FLASH_WHITE)
                                 ) {
-                                    items(allSyncedAndUnsyncedPatients) { patient ->
+                                    items(allPatientSummaries, key = { it.logicalId }) { patient ->
                                         Box(
                                             modifier = modifier
                                                 .fillMaxWidth()
                                                 .padding(horizontal = 8.dp)
                                                 .background(ANTI_FLASH_WHITE)
                                         ) {
-                                            if (patient.resourceType == RegisterViewModel.AllPatientsResourceType.Patient) {
-                                                val patientData = patient.patient
-                                                patientData?.let {
-                                                    SyncedPatientCardItem(
-                                                        patientData = patientData,
-                                                        patient = patient,
-                                                        isSynced = caseSyncStatus[patientData.logicalId],
-                                                    )
-                                                }
-                                            }
+                                            SyncedPatientCardItem(
+                                                patient = patient,
+                                                isSynced = caseSyncStatus[patient.logicalId],
+                                            )
                                         }
                                     }
                                 }
@@ -323,10 +302,6 @@ fun ViewAllPatientsScreen(
                                         }
                                     )
                                 }
-                                submissions = stringResource(
-                                    id = R.string.total_submissions,
-                                    allSyncedPatients.size.toString()
-                                )
 
                                 if (viewModel.isFetching.collectAsState().value){
                                     Column(modifier = Modifier

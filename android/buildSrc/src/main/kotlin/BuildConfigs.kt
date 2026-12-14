@@ -2,8 +2,8 @@ object BuildConfigs {
     const val minSdk = 29
     const val compileSdk = 35
     const val targetSdk = 36
-    const val versionCode = 66
-    const val versionName = "AA_v1.9.0-66"
+    const val versionCode = 67
+    const val versionName = "AA_v1.9.0-67"
     const val applicationId = "in.ac.iisc.arogyam"
     const val jvmToolchain = 17
     const val kotlinCompilerExtensionVersion = "1.5.8"

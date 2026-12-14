@@ -35,6 +35,7 @@ import androidx.core.os.bundleOf
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavController
 import androidx.navigation.fragment.NavHostFragment
+import androidx.navigation.navOptions
 import com.google.android.fhir.FhirEngine
 import com.google.android.fhir.sync.CurrentSyncJobStatus
 import com.google.android.material.bottomnavigation.BottomNavigationView
@@ -268,30 +269,20 @@ open class AppMainActivity() : BaseMultiLanguageActivity(), QuestionnaireHandler
     bottomNavigationView.setOnItemSelectedListener { item ->
       when (item.itemId) {
         R.id.navigation_register -> {
-          if (navController.currentDestination?.id != R.id.registerFragment) {
-            navController.popBackStack(R.id.registerFragment, false)
-            navController.navigate(
-              R.id.registerFragment,
-              bundleOf(
-                NavigationArg.SCREEN_TITLE to topMenuConfig?.display,
-                NavigationArg.REGISTER_ID to topMenuConfigId,
-              )
+          showTab(R.id.registerFragment) {
+            bundleOf(
+              NavigationArg.SCREEN_TITLE to topMenuConfig?.display,
+              NavigationArg.REGISTER_ID to topMenuConfigId,
             )
           }
           true
         }
         R.id.navigation_tasks -> {
-          if (navController.currentDestination?.id != R.id.tasksFragment) {
-            navController.popBackStack(R.id.tasksFragment, false)
-            navController.navigate(R.id.tasksFragment)
-          }
+          showTab(R.id.tasksFragment)
           true
         }
         R.id.navigation_dashboard -> {
-          if (navController.currentDestination?.id != R.id.dashboardFragment) {
-            navController.popBackStack(R.id.dashboardFragment, false)
-            navController.navigate(R.id.dashboardFragment)
-          }
+          showTab(R.id.dashboardFragment)
           true
         }
         else -> false
@@ -304,6 +295,23 @@ open class AppMainActivity() : BaseMultiLanguageActivity(), QuestionnaireHandler
         R.id.tasksFragment -> bottomNavigationView.menu.findItem(R.id.navigation_tasks)?.isChecked = true
         R.id.dashboardFragment -> bottomNavigationView.menu.findItem(R.id.navigation_dashboard)?.isChecked = true
       }
+    }
+  }
+
+  /**
+   * Shows a bottom-navigation tab, returning to its existing screen when one is on the back stack.
+   *
+   * This used to pop back to the tab and then navigate to it again, which pushed a second copy on
+   * top of the one it had just returned to. Every Cases-tab tap from another tab therefore added a
+   * RegisterFragment, each keeping its own RegisterViewModel with the whole patient list (about 7
+   * MB for about 735 cases), and Back had to walk through every copy. The screen we return to
+   * reloads its data in onResume, so nothing is lost by reusing it.
+   */
+  private fun showTab(destinationId: Int, args: () -> Bundle? = { null }) {
+    if (navController.currentDestination?.id == destinationId) return
+    val returnedToExisting = navController.popBackStack(destinationId, false)
+    if (!returnedToExisting) {
+      navController.navigate(destinationId, args(), navOptions { launchSingleTop = true })
     }
   }
 

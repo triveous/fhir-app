@@ -201,8 +201,6 @@ class SearchTasksFragment : Fragment(), OnSyncListener {
                         ),
                     )
                 }
-                registerViewModel.getAllPatients()
-                registerViewModel.getAllDraftResponses()
                 registerViewModel.getAllUnSyncedPatients()
             }
             is CurrentSyncJobStatus.Failed -> {
