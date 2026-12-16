@@ -20,11 +20,13 @@ import android.app.Application
 import android.content.Intent
 import android.os.Bundle
 import android.os.Looper
+import android.view.View
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ApplicationProvider
 import ca.uhn.fhir.context.FhirContext
 import com.google.android.fhir.FhirEngine
+import com.google.android.fhir.datacapture.DataCaptureConfig
 import com.google.android.fhir.datacapture.QuestionnaireFragment
 import com.google.android.fhir.datacapture.R as DataCaptureR
 import com.google.android.fhir.datacapture.views.QuestionnaireViewItem
@@ -43,12 +45,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
+import org.hl7.fhir.r4.model.Attachment
+import org.hl7.fhir.r4.model.CodeType
+import org.hl7.fhir.r4.model.Coding
 import org.hl7.fhir.r4.model.Questionnaire
 import org.hl7.fhir.r4.model.QuestionnaireResponse
 import org.hl7.fhir.r4.model.ResourceType
 import org.hl7.fhir.r4.model.StringType
+import org.hl7.fhir.r4.model.Type
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.fail
@@ -66,6 +73,8 @@ import org.smartregister.fhircore.engine.util.DispatcherProvider
 import org.smartregister.fhircore.engine.util.SharedPreferenceKey
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
 import org.smartregister.fhircore.engine.util.extension.decodeResourceFromString
+import org.smartregister.fhircore.quest.QuestApplication
+import org.smartregister.fhircore.quest.R
 import org.smartregister.fhircore.quest.app.fakes.Faker
 import org.smartregister.fhircore.quest.robolectric.RobolectricTest
 import org.smartregister.fhircore.quest.util.DraftsUtils
@@ -92,6 +101,7 @@ class QuestionnaireActivityAutosaveTest : RobolectricTest() {
   private val questionnaireConfig =
     QuestionnaireConfig(id = "registration", title = "Patient registration", saveDraft = true)
   private lateinit var controller: ActivityController<QuestionnaireActivity>
+  private lateinit var questionnaire: Questionnaire
 
   @Before
   fun setUp() {
@@ -99,7 +109,7 @@ class QuestionnaireActivityAutosaveTest : RobolectricTest() {
     // work immediately, which hides anything that is lost between onPause() and onDestroy().
     Dispatchers.resetMain()
     hiltRule.inject()
-    val questionnaire: Questionnaire =
+    questionnaire =
       ApplicationProvider.getApplicationContext<Application>()
         .assets
         .open("sample_patient_registration.json")
@@ -129,6 +139,8 @@ class QuestionnaireActivityAutosaveTest : RobolectricTest() {
     super.tearDown()
     if (this::controller.isInitialized) runCatching { controller.pause().stop().destroy() }
     sharedPreferencesHelper.remove(SharedPreferenceKey.DRAFTS.name)
+    dataCaptureConfig().questionnaireItemViewHolderFactoryMatchersProviderFactory = null
+    Thread.currentThread().setUncaughtExceptionHandler(null)
   }
 
   @Test
@@ -207,6 +219,158 @@ class QuestionnaireActivityAutosaveTest : RobolectricTest() {
     assertEquals("Asha", displayedText("patient-name-given"))
   }
 
+  @Test
+  fun `deleting a photo keeps the form open and removes only that photo`() {
+    questionnaire = photoForm()
+    useAppWidgets()
+    openForm()
+    answer("smokes", Coding("http://example.org/answers", "yes", "Yes"))
+    answer("photo-1", photo("photo-1.jpg", documentId = "doc-1"))
+    answer("photo-2", photo("photo-2.jpg", documentId = "doc-2"))
+    passAutosaveTicks(1)
+    assertEquals(listOf("doc-1", "doc-2"), savedDraft()?.photoDocumentIds())
+
+    val crashes = recordCrashes()
+    displayedRow("photo-1").findViewById<View>(R.id.photo_delete).performClick()
+    await("the photo to be deleted") {
+      passTime()
+      savedDraft()?.photoDocumentIds() == listOf("doc-2")
+    }
+    repeat(10) { passTime() }
+
+    assertEquals(emptyList<Throwable>(), crashes)
+
+    assertEquals(listOf("smokes", "photo-1", "photo-2"), displayedLinkIds())
+    assertFalse(controller.get().isFinishing)
+    assertNotNull(displayedViewItem("smokes")?.answers?.firstOrNull())
+  }
+
+  @Test
+  fun `scrolling a photo away while its deletion is still saving keeps the form open`() {
+    questionnaire = photoForm()
+    useAppWidgets()
+    openForm()
+    answer("photo-1", photo("photo-1.jpg", documentId = "doc-1"))
+    answer("photo-2", photo("photo-2.jpg", documentId = "doc-2"))
+    passAutosaveTicks(1)
+    val row = displayedRow("photo-1")
+    val saveMayFinish = CompletableDeferred<Unit>()
+    var saveStarted = false
+    coEvery { engine.get(ResourceType.QuestionnaireResponse, any()) } coAnswers
+      {
+        saveStarted = true
+        saveMayFinish.await()
+        throw ResourceNotFoundException(ResourceType.QuestionnaireResponse.name, secondArg())
+      }
+
+    val crashes = recordCrashes()
+    row.findViewById<View>(R.id.photo_delete).performClick()
+    await("the deletion to start saving") {
+      passTime()
+      saveStarted
+    }
+    formList()!!.run {
+      scrollToPosition(displayedLinkIds().indexOf("photo-2"))
+      layout(0, 0, 1080, 1)
+    }
+    assertNull("The row should have left the list", row.parent)
+    saveMayFinish.complete(Unit)
+    await("the photo to be deleted") {
+      passTime()
+      savedDraft()?.photoDocumentIds() == listOf("doc-2")
+    }
+    repeat(10) { passTime() }
+
+    assertEquals(emptyList<Throwable>(), crashes)
+  }
+
+  /** Errors that would have closed the app. Without this the test carries on and passes. */
+  private fun recordCrashes(): List<Throwable> {
+    val crashes = mutableListOf<Throwable>()
+    Thread.currentThread().setUncaughtExceptionHandler { _, error -> crashes += error }
+    return crashes
+  }
+
+  /** [QuestApplication] registers the app's own widgets, but these tests run without it. */
+  private fun useAppWidgets() {
+    dataCaptureConfig().questionnaireItemViewHolderFactoryMatchersProviderFactory =
+      QuestionnaireItemViewHolderFactoryMatchersProviderFactoryImpl
+  }
+
+  /** The library keeps its configuration internal. */
+  private fun dataCaptureConfig(): DataCaptureConfig {
+    val holder = Class.forName("com.google.android.fhir.datacapture.DataCapture")
+    val getter = holder.declaredMethods.single { it.returnType == DataCaptureConfig::class.java }
+    getter.isAccessible = true
+    return getter.invoke(
+      holder.getField("INSTANCE").get(null),
+      ApplicationProvider.getApplicationContext<Application>(),
+    ) as DataCaptureConfig
+  }
+
+  private fun photoForm() =
+    Questionnaire().apply {
+      id = "registration"
+      addSubjectType("Patient")
+      addItem().apply {
+        linkId = "smokes"
+        text = "Do you smoke?"
+        type = Questionnaire.QuestionnaireItemType.CHOICE
+        addAnswerOption().value = Coding("http://example.org/answers", "yes", "Yes")
+        addAnswerOption().value = Coding("http://example.org/answers", "no", "No")
+      }
+      listOf("photo-1", "photo-2").forEach { photoLinkId ->
+        addItem().apply {
+          linkId = photoLinkId
+          text = photoLinkId
+          type = Questionnaire.QuestionnaireItemType.ATTACHMENT
+          addExtension("http://hl7.org/fhir/StructureDefinition/mimeType", CodeType("image/*"))
+        }
+      }
+    }
+
+  private fun photo(title: String, documentId: String) =
+    Attachment().apply {
+      contentType = "image/jpeg"
+      this.title = title
+      url = "http://example.org/fhir/DocumentReference/$documentId/\$binary-access-read"
+    }
+
+  private fun QuestionnaireResponse.photoDocumentIds(): List<String> =
+    item.mapNotNull { row ->
+      (row.answer.firstOrNull()?.value as? Attachment)
+        ?.url
+        ?.substringAfter("DocumentReference/")
+        ?.substringBefore("/")
+    }
+
+  private fun answer(linkId: String, value: Type) {
+    val viewItem =
+      checkNotNull(displayedViewItem(linkId)) { "$linkId is not on: ${displayedLinkIds()}" }
+    runBlocking {
+      viewItem.setAnswer(
+        QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().setValue(value),
+      )
+    }
+    await("$linkId to be answered") { displayedViewItem(linkId)?.answers?.isNotEmpty() == true }
+  }
+
+  private fun displayedRow(linkId: String): View {
+    val position = displayedLinkIds().indexOf(linkId)
+    var row: View? = null
+    await("the row of $linkId") {
+      val list = formList()
+      list?.measure(
+        View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(8000, View.MeasureSpec.EXACTLY),
+      )
+      list?.layout(0, 0, 1080, 8000)
+      row = list?.findViewHolderForAdapterPosition(position)?.itemView
+      row != null
+    }
+    return row!!
+  }
+
   private fun openForm(savedState: Bundle? = null) {
     controller =
       Robolectric.buildActivity(
@@ -243,6 +407,12 @@ class QuestionnaireActivityAutosaveTest : RobolectricTest() {
     idle()
   }
 
+  /** Lets work that pauses, or that runs on another thread, carry on. */
+  private fun passTime() {
+    Thread.sleep(20)
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+  }
+
   private fun savedDraft(): QuestionnaireResponse? =
     DraftsUtils.findDraftByLogicalId(
       sharedPreferencesHelper,
@@ -270,21 +440,21 @@ class QuestionnaireActivityAutosaveTest : RobolectricTest() {
 
   /** The rows on the current page. Their wrapper type is internal to the library. */
   private fun displayedViewItems(): List<QuestionnaireViewItem> {
-    val adapter =
-      controller
-        .get()
-        .supportFragmentManager
-        .findFragmentByTag(QuestionnaireActivity.QUESTIONNAIRE_FRAGMENT_TAG)
-        ?.view
-        ?.findViewById<RecyclerView>(DataCaptureR.id.questionnaire_edit_recycler_view)
-        ?.adapter as? ListAdapter<*, *>
-        ?: return emptyList()
+    val adapter = formList()?.adapter as? ListAdapter<*, *> ?: return emptyList()
     return adapter.currentList.mapNotNull { row ->
       row.javaClass.methods
         .firstOrNull { it.returnType == QuestionnaireViewItem::class.java }
         ?.invoke(row) as? QuestionnaireViewItem
     }
   }
+
+  private fun formList(): RecyclerView? =
+    controller
+      .get()
+      .supportFragmentManager
+      .findFragmentByTag(QuestionnaireActivity.QUESTIONNAIRE_FRAGMENT_TAG)
+      ?.view
+      ?.findViewById(DataCaptureR.id.questionnaire_edit_recycler_view)
 
   private fun await(description: String, condition: () -> Boolean) {
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)

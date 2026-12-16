@@ -102,7 +102,6 @@ import org.smartregister.fhircore.quest.camerax.PendingPhotoOperationStore
 import org.smartregister.fhircore.quest.ml.AiModelSelection
 import org.smartregister.fhircore.quest.ml.AiModelSelector
 import org.smartregister.fhircore.quest.ml.PyTorchModelPrewarmer
-import org.smartregister.fhircore.quest.ui.register.customui.extractDocumentReferenceId
 import org.smartregister.fhircore.quest.util.PostHogAnalytics
 import org.smartregister.fhircore.quest.util.ScreeningTimer
 import timber.log.Timber
@@ -1483,29 +1482,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity(), QuestionnaireAttachme
     if (liveSnapshot != null && DraftsUtils.responseReferencesDocument(liveSnapshot, docId)) {
       return true
     }
-    val liveAttachmentStillReferences =
-      liveSnapshot?.let { response ->
-        extractAllAttachmentIds(response).contains(docId)
-      } ?: false
-    if (liveAttachmentStillReferences) return true
     return viewModel.isDocumentReferencedInSavedDrafts(docId)
-  }
-
-  private fun extractAllAttachmentIds(response: QuestionnaireResponse): Set<String> {
-    val ids = mutableSetOf<String>()
-    fun walk(items: List<QuestionnaireResponse.QuestionnaireResponseItemComponent>) {
-      items.forEach { item ->
-        item.answer.forEach { ans ->
-          ans.valueAttachment?.url?.let { url ->
-            extractDocumentReferenceId(url)?.let { ids.add(it) }
-          }
-          walk(ans.item)
-        }
-        walk(item.item)
-      }
-    }
-    walk(response.item)
-    return ids
   }
 
   private fun extractResponseLogicalId(responseJson: String?): String? {

@@ -1150,7 +1150,11 @@ internal object CustomAttachmentViewHolderFactory :
 
             private fun displaySnackbar(view: View, @StringRes textResource: Int) {
 
-                Snackbar.make(view, context.getString(textResource), Snackbar.LENGTH_SHORT).show()
+                // The row can scroll away while a save is running, and Snackbar crashes without a parent.
+                val anchor =
+                    if (view.isAttachedToWindow) view else context.findViewById(android.R.id.content)
+
+                Snackbar.make(anchor, context.getString(textResource), Snackbar.LENGTH_SHORT).show()
 
             }
 
