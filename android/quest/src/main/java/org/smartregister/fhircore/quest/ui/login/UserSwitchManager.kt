@@ -41,6 +41,9 @@ import org.smartregister.fhircore.engine.util.SecureSharedPreference
 import org.smartregister.fhircore.engine.util.SharedPreferenceKey
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
 import org.smartregister.fhircore.engine.util.extension.logicalId
+import org.smartregister.fhircore.quest.camerax.PendingCaptureStore
+import org.smartregister.fhircore.quest.camerax.PendingPhotoOperationStore
+import org.smartregister.fhircore.quest.ui.questionnaire.DraftStorageGate
 import org.smartregister.fhircore.quest.ui.register.customui.EXTENSION_FILE_LOCATION
 import org.smartregister.fhircore.quest.ui.register.patients.DocumentReferenceCaseType
 import timber.log.Timber
@@ -106,6 +109,7 @@ constructor(
    * different user log in next.
    */
   fun onLogout(fullySynced: Boolean) {
+    DraftStorageGate.invalidateAllSessions()
     secureSharedPreference.deleteSessionPin()
     secureSharedPreference.setUserSwitchAllowed(fullySynced)
   }
@@ -131,12 +135,22 @@ constructor(
   suspend fun clearPreviousUserData(previousUsername: String) =
     withContext(dispatcherProvider.io()) {
       Timber.i("Different user logging in; clearing the previous user's data")
+      DraftStorageGate.invalidateAllSessions()
       stopSync()
       purgeUserResources()
+      clearPendingPhotoArtifacts()
       clearUserPreferences()
       secureSharedPreference.clearPreviousUserSession()
       tokenAuthenticator.removeAccount(previousUsername)
     }
+
+  private fun clearPendingPhotoArtifacts() {
+    runCatching {
+      val opsStore = PendingPhotoOperationStore(context.filesDir)
+      opsStore.clearAll()
+      PendingCaptureStore(context.filesDir, opsStore).clearAllStaged()
+    }.onFailure { Timber.w(it, "Could not clear pending photo handoff artifacts on user switch") }
+  }
 
   /** A sync running under the previous user's session must not write while records are purged. */
   private suspend fun stopSync() {

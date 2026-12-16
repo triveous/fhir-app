@@ -26,6 +26,7 @@ import com.google.android.fhir.db.ResourceNotFoundException
 import com.google.gson.Gson
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -38,7 +39,9 @@ import kotlinx.coroutines.test.setMain
 import org.hl7.fhir.r4.model.Bundle
 import org.hl7.fhir.r4.model.QuestionnaireResponse
 import org.hl7.fhir.r4.model.QuestionnaireResponse.QuestionnaireResponseStatus
+import org.hl7.fhir.r4.model.Reference
 import org.hl7.fhir.r4.model.ResourceType
+import org.hl7.fhir.r4.model.StringType
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -59,6 +62,7 @@ import org.smartregister.fhircore.quest.util.DraftsUtils.getAllDraftsJsonFromSha
 import org.smartregister.fhircore.quest.util.DraftsUtils.parseDraftResponses
 import org.smartregister.fhircore.quest.util.DraftsUtils.saveBundleToSharedPreferences
 import org.smartregister.fhircore.quest.ui.login.UserSwitchManager
+import org.smartregister.fhircore.quest.ui.questionnaire.DraftStorageGate
 
 /**
  * A draft whose case has been submitted must disappear from the register immediately. QA could
@@ -274,6 +278,113 @@ class RegisterViewModelSubmittedDraftTest {
             assertEquals(1, viewModel.allSavedDraftResponse.value.size)
         }
 
+    @Test
+    fun `getAllDraftResponses filters preferences drafts by owner and excludes completed responses`() =
+        runTest(testDispatcher) {
+            val parser = FhirContext.forR4Cached().newJsonParser()
+            val bundle =
+                Bundle().apply {
+                    addEntry(
+                        Bundle.BundleEntryComponent().apply {
+                            resource =
+                                QuestionnaireResponse().apply {
+                                    id = "draft-mine"
+                                    author = Reference("Practitioner/prac-1")
+                                }
+                        },
+                    )
+                    addEntry(
+                        Bundle.BundleEntryComponent().apply {
+                            resource =
+                                QuestionnaireResponse().apply {
+                                    id = "draft-other"
+                                    author = Reference("Practitioner/prac-2")
+                                }
+                        },
+                    )
+                    addEntry(
+                        Bundle.BundleEntryComponent().apply {
+                            resource =
+                                QuestionnaireResponse().apply {
+                                    id = "draft-completed"
+                                    author = Reference("Practitioner/prac-1")
+                                }
+                        },
+                    )
+                }
+            saveBundleToSharedPreferences(sharedPreferencesHelper, parser, bundle)
+
+            coEvery { fhirEngine.get(ResourceType.QuestionnaireResponse, "draft-completed") } returns
+                QuestionnaireResponse().apply {
+                    id = "draft-completed"
+                    status = QuestionnaireResponseStatus.COMPLETED
+                }
+
+            val viewModel = createViewModel(practitionerUserId = "prac-1")
+            viewModel.getAllDraftResponses()
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf("draft-mine"),
+                viewModel.allSavedDraftResponse.value.map { it.id.removePrefix("QuestionnaireResponse/") },
+            )
+        }
+
+    @Test
+    fun `softDeleteDraft invalidates active draft session token in storage gate`() =
+        runTest(testDispatcher) {
+            DraftStorageGate.resetForTesting()
+            val epoch = DraftStorageGate.registerSession("draft-1", "tok-active")
+            storeDrafts("draft-1")
+            val viewModel = createViewModel(practitionerUserId = "prac-1")
+
+            viewModel.softDeleteDraft("QuestionnaireResponse/draft-1")
+            advanceUntilIdle()
+
+            assertTrue(
+                "Active session token must be invalidated when draft is explicitly deleted",
+                !DraftStorageGate.isSessionActive("draft-1", "tok-active", epoch),
+            )
+        }
+
+    @Test
+    fun `findDraftGivenName extracts patient-name-given safely and returns null for pre-name drafts`() {
+        val withName =
+            QuestionnaireResponse().apply {
+                addItem(
+                    QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+                        linkId = "basic-info-group"
+                        addItem(
+                            QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+                                linkId = "patient-name-given"
+                                addAnswer(
+                                    QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+                                        value = StringType("Kavita")
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            }
+        val preNameSingleItem =
+            QuestionnaireResponse().apply {
+                addItem(
+                    QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+                        linkId = "screening-group"
+                        addItem(
+                            QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+                                linkId = "patient-screening-image-1"
+                            },
+                        )
+                    },
+                )
+            }
+
+        assertEquals("Kavita", findDraftGivenName(withName))
+        assertEquals(null, findDraftGivenName(preNameSingleItem))
+    }
+
     /**
      * Writes drafts exactly the way the app does, so the read side is symmetric by construction, and
      * returns the ids in the form the register actually hands around — HAPI qualifies a parsed
@@ -304,7 +415,7 @@ class RegisterViewModelSubmittedDraftTest {
         return readBack?.entry?.map { it.resource.id }.orEmpty()
     }
 
-    private fun createViewModel() =
+    private fun createViewModel(practitionerUserId: String = "") =
         RegisterViewModel(
             registerRepository = registerRepository,
             configurationRegistry = mockk<ConfigurationRegistry>(relaxed = true),
@@ -313,7 +424,10 @@ class RegisterViewModelSubmittedDraftTest {
                 object : DispatcherProvider {
                     override fun io() = testDispatcher
                 },
-            secureSharedPreference = mockk<SecureSharedPreference>(relaxed = true),
+            secureSharedPreference =
+                mockk<SecureSharedPreference>(relaxed = true) {
+                    every { getPractitionerUserId() } returns practitionerUserId
+                },
             resourceDataRulesExecutor = mockk<ResourceDataRulesExecutor>(relaxed = true),
             fhirEngine = fhirEngine,
             featureFlagUtil = mockk<FeatureFlagUtil>(relaxed = true),

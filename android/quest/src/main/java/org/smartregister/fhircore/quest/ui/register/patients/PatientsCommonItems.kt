@@ -3,6 +3,7 @@ package org.smartregister.fhircore.quest.ui.register.patients
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,7 +17,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,6 +33,8 @@ import androidx.compose.ui.unit.sp
 import com.google.android.fhir.datacapture.extensions.asStringValue
 import org.hl7.fhir.r4.model.QuestionnaireResponse
 import org.smartregister.fhircore.quest.R
+import org.smartregister.fhircore.engine.ui.theme.LightColors
+import org.smartregister.fhircore.quest.theme.Body16Normal
 import org.smartregister.fhircore.quest.theme.Colors.BRANDEIS_BLUE
 import org.smartregister.fhircore.quest.theme.Colors.CRAYOLA
 import org.smartregister.fhircore.quest.theme.Colors.CRAYOLA_LIGHT
@@ -38,7 +43,48 @@ import org.smartregister.fhircore.quest.theme.body18Medium
 import org.smartregister.fhircore.quest.theme.bodyExtraBold
 import org.smartregister.fhircore.quest.theme.bodyNormal
 import org.smartregister.fhircore.quest.ui.main.components.FILTER
+import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireViewModel
+import org.smartregister.fhircore.quest.ui.register.components.EmptyStateSection
 import org.smartregister.fhircore.quest.util.OpensrpDateUtils.convertToDate
+
+/** Shown in place of the drafts while there are none to list: still loading, failed, or truly none. */
+@Composable
+internal fun DraftsPlaceholder(loadState: DraftsLoadState, onRetry: () -> Unit) {
+    if (loadState == DraftsLoadState.LOADED) {
+        EmptyStateSection(
+            isFetchingPatients = false,
+            textLabel = stringResource(id = R.string.no_draft_patients),
+            icon = painterResource(id = R.drawable.ic_cases_draft),
+        )
+        return
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(300.dp)
+            .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (loadState == DraftsLoadState.LOADING) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(48.dp),
+                strokeWidth = 4.dp,
+                color = LightColors.primary,
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(text = stringResource(id = R.string.loading_drafts), style = Body16Normal())
+        } else {
+            Text(text = stringResource(id = R.string.drafts_load_failed), style = Body16Normal())
+            TextButton(onClick = onRetry) {
+                Text(
+                    text = stringResource(id = org.smartregister.fhircore.engine.R.string.try_again),
+                    color = LightColors.primary,
+                )
+            }
+        }
+    }
+}
 
 @Composable
 internal fun DraftsItem(
@@ -48,8 +94,10 @@ internal fun DraftsItem(
     onEditResponse: (QuestionnaireResponse) -> Unit,
     onDeleteResponse: (String, Boolean) -> Unit,
 ) {
-    val result = response.item?.firstOrNull()?.item.takeIf { (it?.size ?: 0) >= 1 }
-    val title = result?.get(1)?.answer?.firstOrNull()?.value?.asStringValue() ?: "Guest"
+    val givenName = findDraftGivenName(response)
+    val result = response.item?.firstOrNull()?.item.takeIf { (it?.size ?: 0) >= 2 }
+    val legacyTitle = result?.getOrNull(1)?.answer?.firstOrNull()?.value?.asStringValue()?.takeIf { it.isNotBlank() }
+    val title = givenName ?: legacyTitle ?: stringResource(id = R.string.unfinished_screening)
 
     Card(
         modifier = Modifier
@@ -258,3 +306,26 @@ fun getSyncImageList(imageCount: Int): String =
 @Composable
 fun getPatientsCount(patientsCount: Int): String =
     stringResource(id = R.string.patients_left, patientsCount.toString())
+
+internal fun findDraftGivenName(response: QuestionnaireResponse): String? {
+    fun search(items: List<QuestionnaireResponse.QuestionnaireResponseItemComponent>): String? {
+        items.forEach { item ->
+            if (item.linkId == QuestionnaireViewModel.PATIENT_GIVEN_NAME_LINK_ID) {
+                val value =
+                    item.answer
+                        .firstOrNull()
+                        ?.value
+                        ?.asStringValue()
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                if (value != null) return value
+            }
+            search(item.item)?.let { return it }
+            item.answer.forEach { answer ->
+                search(answer.item)?.let { return it }
+            }
+        }
+        return null
+    }
+    return search(response.item)
+}

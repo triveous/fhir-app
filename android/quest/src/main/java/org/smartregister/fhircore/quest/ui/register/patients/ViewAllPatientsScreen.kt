@@ -184,6 +184,7 @@ fun ViewAllPatientsScreen(
                 val allPatientSummaries by viewModel.allPatientSummariesStateFlow.collectAsState()
                 val caseSyncStatus by viewModel.caseSyncStatusStateFlow.collectAsState()
                 val savedRes by viewModel.allSavedDraftResponse.collectAsState()
+                val draftsLoadState by viewModel.draftsLoadState.collectAsState()
                 val isFetching by viewModel.isFetching.collectAsState()
 
                 Column(
@@ -226,7 +227,7 @@ fun ViewAllPatientsScreen(
                             .fillMaxWidth()
                     ) {
 
-                        if (isFetching){
+                        if (isFetching && selectedFilter != FilterType.DRAFTS) {
                             Column(modifier = Modifier
                                 .fillMaxWidth()
                                 .fillMaxHeight(),
@@ -293,36 +294,20 @@ fun ViewAllPatientsScreen(
                                     )
                                 }
 
-                                if (viewModel.isFetching.collectAsState().value){
-                                    Column(modifier = Modifier
-                                        .fillMaxWidth()
-                                        .fillMaxHeight(),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.Center) {
-                                        CircularProgressIndicator(
-                                            modifier = modifier
-                                                .size(48.dp),
-                                            strokeWidth = 4.dp,
-                                            color = LightColors.primary,
-                                        )
-                                        Spacer(Modifier.height(8.dp))
-                                        Text(stringResource(org.smartregister.fhircore.engine.R.string.loading))
-                                    }
-                                }else{
-                                    ShowAllDrafts(
-                                        modifier = modifier,
-                                        drafts = savedRes,
-                                        viewModel = viewModel,
-                                        onDeleteResponse = { id, isShowDeleteDialog ->
-                                            deleteDraftId = id
-                                            showDeleteDialog = isShowDeleteDialog
-                                        },
-                                        onEditResponse = {
-                                            onEditDraftClicked(it)
-                                        },
-                                        allDraftsSize = 1
-                                    )
-                                }
+                                ShowAllDrafts(
+                                    modifier = modifier,
+                                    drafts = savedRes,
+                                    loadState = draftsLoadState,
+                                    viewModel = viewModel,
+                                    onDeleteResponse = { id, isShowDeleteDialog ->
+                                        deleteDraftId = id
+                                        showDeleteDialog = isShowDeleteDialog
+                                    },
+                                    onEditResponse = {
+                                        onEditDraftClicked(it)
+                                    },
+                                    allDraftsSize = 1
+                                )
 
                             }
                         }
@@ -449,6 +434,7 @@ fun ShowUnSyncedPatients2(
 fun ShowAllDrafts(
     modifier: Modifier,
     drafts: List<QuestionnaireResponse>,
+    loadState: DraftsLoadState,
     viewModel: RegisterViewModel,
     onDeleteResponse: (String, Boolean) -> Unit,
     onEditResponse: (QuestionnaireResponse) -> Unit,
@@ -467,13 +453,11 @@ fun ShowAllDrafts(
                     .padding(horizontal = 16.dp, vertical = 16.dp)
                     .fillMaxSize()
             ) {
-                Text(text = stringResource(id = R.string.dynamic_total_drafts, drafts.size))
-                Spacer(modifier = Modifier.height(4.dp))
-                EmptyStateSection(
-                    false,
-                    textLabel = stringResource(id = R.string.no_draft_patients),
-                    icon = painterResource(id = R.drawable.ic_cases_draft)
-                )
+                if (loadState == DraftsLoadState.LOADED) {
+                    Text(text = stringResource(id = R.string.dynamic_total_drafts, drafts.size))
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+                DraftsPlaceholder(loadState = loadState, onRetry = viewModel::getAllDraftResponses)
             }
         } else {
             Column(

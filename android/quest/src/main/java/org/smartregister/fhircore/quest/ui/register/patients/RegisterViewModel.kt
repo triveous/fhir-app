@@ -49,6 +49,8 @@ import com.google.android.fhir.search.search
 import com.google.gson.Gson
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
@@ -113,17 +115,20 @@ import org.smartregister.fhircore.engine.util.extension.monthsPassed
 import org.smartregister.fhircore.engine.util.extension.valueToString
 import org.smartregister.fhircore.engine.util.extension.yearsPassed
 import org.smartregister.fhircore.quest.BuildConfig
+import org.smartregister.fhircore.quest.camerax.PendingCaptureStore
+import org.smartregister.fhircore.quest.camerax.PendingPhotoOperationStore
 import org.smartregister.fhircore.quest.data.register.RegisterPagingSource
 import org.smartregister.fhircore.quest.data.register.model.RegisterPagingSourceState
 import org.smartregister.fhircore.quest.ui.login.UserSwitchManager
 import org.smartregister.fhircore.quest.ui.main.AppMainEvent
+import org.smartregister.fhircore.quest.ui.questionnaire.DraftStorageGate
+import org.smartregister.fhircore.quest.ui.questionnaire.PhotoHandoffReconciler
 import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireViewModel
 import org.smartregister.fhircore.quest.ui.register.tasks.TaskCodes
 import org.smartregister.fhircore.quest.ui.register.tasks.loadAssignedTasks
 import org.smartregister.fhircore.engine.util.FeatureFlagUtil
+import org.smartregister.fhircore.quest.util.DraftBundleReadResult
 import org.smartregister.fhircore.quest.util.DraftsUtils
-import org.smartregister.fhircore.quest.util.DraftsUtils.getAllDraftsJsonFromSharedPreferences
-import org.smartregister.fhircore.quest.util.DraftsUtils.parseDraftResponses
 import org.smartregister.fhircore.quest.util.OpensrpDateUtils
 import org.smartregister.fhircore.quest.util.OpensrpDateUtils.convertToDateStringToDate
 import org.smartregister.fhircore.quest.util.PostHogAnalytics
@@ -274,6 +279,15 @@ constructor(
         MutableStateFlow<List<QuestionnaireResponse>>(emptyList())
     val allSavedDraftResponse: StateFlow<List<QuestionnaireResponse>> =
         _allSavedDraftResponseStateFlow
+
+    // Scoped to the drafts list only, like [isFetchingPatients]. An empty list means "no drafts" only
+    // once this is LOADED.
+    private val _draftsLoadState = MutableStateFlow(DraftsLoadState.LOADING)
+    val draftsLoadState: StateFlow<DraftsLoadState> = _draftsLoadState
+    @Volatile private var listedDraftsJson: String? = null
+
+    /** The drafts found in the engine, kept on the list while a refresh searches again. */
+    @Volatile private var listedEngineDrafts: List<QuestionnaireResponse> = emptyList()
 
     private val _allUnSyncedStateFlow = MutableStateFlow<List<Patient2>>(emptyList())
     val allUnSyncedStateFlow: StateFlow<List<Patient2>> = _allUnSyncedStateFlow
@@ -1762,46 +1776,149 @@ constructor(
         }
     }
 
+    /**
+     * Lists the drafts saved on this device, newest first.
+     *
+     * Saved drafts are shown before anything reads the database. Release builds encrypt it, and the
+     * encrypted database has a single lock: every read, even by id, waits until the query that loads
+     * all the cases has finished, which can take seconds.
+     */
     fun getAllDraftResponses() {
         getAllDraftResponsesJob?.cancel()
-        getAllDraftResponsesJob = viewModelScope.launch(dispatcherProvider.io()) {
-            _isFetching.value = true
-            try {
-                val allResponses = mutableListOf<QuestionnaireResponse>()
-                try {
-                    val parser = FhirContext.forR4Cached().newJsonParser()
-                    val draftResponsesJson =
-                        getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper)
-                    if (!draftResponsesJson.isNullOrEmpty()) {
-                        val allDrafts = parseDraftResponses(parser, draftResponsesJson)
-                        allDrafts?.entry?.fastForEach {
-                            allResponses.add(it.resource as QuestionnaireResponse)
-                        }
-                    }
-                } catch (exception: Exception) {
-                    Timber.e(exception, "An error occurred while getting all drafts")
-                }
-
-                val userName = getUserName()
-                val responses = fhirEngine.search<QuestionnaireResponse> {
-                    filter(TokenClientParam("status"), { value = of(QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS.toCode()) })
-                    filter(ReferenceClientParam("author"), { value = "Practitioner/$userName" })
-                }.fastMap {
-                    it.resource
-                }
-
-                _allSavedDraftResponseStateFlow.value =
-                    (allResponses + responses)
-                        .distinctBy {
-                            it.id?.extractLogicalIdUuid()?.takeIf { id -> id.isNotBlank() } ?: it.id
-                        }
-                        .sortedByDescending { it.meta?.lastUpdated }
-            } finally {
-                if (getAllDraftResponsesJob === coroutineContext[Job]) {
-                    _isFetching.value = false
-                }
-            }
+        val draftsJson = sharedPreferencesHelper.read(SharedPreferenceKey.DRAFTS.name, null)
+        // A refresh that has nothing new to show must not turn "no drafts" back into "loading".
+        if (_draftsLoadState.value != DraftsLoadState.LOADED || draftsJson != listedDraftsJson) {
+            _draftsLoadState.value = DraftsLoadState.LOADING
         }
+        listedDraftsJson = draftsJson
+        getAllDraftResponsesJob = viewModelScope.launch(dispatcherProvider.io()) {
+            val parser = FhirContext.forR4Cached().newJsonParser()
+            val owner =
+                DraftOwner(
+                    userName = getUserName(),
+                    tenantCode = runCatching { sharedPreferencesHelper.getTenantCode() }.getOrNull(),
+                    siteUrl = runCatching { sharedPreferencesHelper.getFhirBaseUrlWithoutDefaultValue() }.getOrNull(),
+                )
+            // Undispatched so that it joins the database queue now, ahead of the cases.
+            val engineSearch = async(start = CoroutineStart.UNDISPATCHED) { searchEngineDrafts(owner) }
+
+            var savedDrafts = readSavedDrafts(parser, owner)
+            savedDrafts?.let { publishDrafts(it + listedEngineDrafts) }
+
+            var engineDrafts = engineSearch.await()
+            if (recoverPendingPhotos(parser, owner)) {
+                // The recovery can change drafts in either place.
+                savedDrafts = readSavedDrafts(parser, owner)
+                engineDrafts = searchEngineDrafts(owner)
+            }
+            ensureActive()
+            if (savedDrafts == null || engineDrafts == null) {
+                // Drafts that are already listed stay listed.
+                _draftsLoadState.value = DraftsLoadState.FAILED
+                return@launch
+            }
+
+            listedEngineDrafts = engineDrafts
+            publishDrafts(savedDrafts + engineDrafts)
+            val unsubmittedDrafts = savedDrafts.filterNot { isAlreadySubmitted(it) }
+            ensureActive()
+            publishDrafts(unsubmittedDrafts + engineDrafts)
+            _draftsLoadState.value = DraftsLoadState.LOADED
+        }
+    }
+
+    private class DraftOwner(val userName: String, val tenantCode: String?, val siteUrl: String?) {
+        fun owns(response: QuestionnaireResponse) =
+            DraftsUtils.matchesOwner(response, userName, tenantCode, siteUrl)
+    }
+
+    private fun publishDrafts(drafts: List<QuestionnaireResponse>) {
+        _allSavedDraftResponseStateFlow.value =
+            drafts
+                .distinctBy {
+                    it.id?.extractLogicalIdUuid()?.takeIf { id -> id.isNotBlank() } ?: it.id
+                }
+                .sortedByDescending { it.meta?.lastUpdated }
+    }
+
+    /** The drafts in shared preferences, or null when they cannot be read. */
+    private fun readSavedDrafts(parser: IParser, owner: DraftOwner): List<QuestionnaireResponse>? =
+        when (val readResult = DraftsUtils.readDraftBundleChecked(sharedPreferencesHelper, parser)) {
+            DraftBundleReadResult.Empty -> emptyList()
+            is DraftBundleReadResult.Corrupt -> {
+                Timber.e(readResult.cause, "Drafts bundle in SharedPreferences is corrupt; preserving raw data")
+                null
+            }
+            is DraftBundleReadResult.Loaded ->
+                readResult.bundle.entry
+                    .mapNotNull { it.resource as? QuestionnaireResponse }
+                    .filter(owner::owns)
+        }
+
+    /** The INPROGRESS responses in the engine, or null when the search fails. */
+    private suspend fun searchEngineDrafts(owner: DraftOwner): List<QuestionnaireResponse>? =
+        try {
+            fhirEngine
+                .search<QuestionnaireResponse> {
+                    filter(TokenClientParam("status"), { value = of(QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS.toCode()) })
+                    filter(ReferenceClientParam("author"), { value = "Practitioner/${owner.userName}" })
+                }
+                .map { it.resource }
+                .filter(owner::owns)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (exception: Exception) {
+            Timber.e(exception, "An error occurred while searching for drafts")
+            null
+        }
+
+    /** The submitted case keeps its draft's id, so a completed response under that id settles it. */
+    private suspend fun isAlreadySubmitted(draft: QuestionnaireResponse): Boolean {
+        val logicalId = draft.id?.extractLogicalIdUuid()?.takeIf { it.isNotBlank() } ?: return false
+        return try {
+            val stored = fhirEngine.get(ResourceType.QuestionnaireResponse, logicalId) as? QuestionnaireResponse
+            stored != null && stored.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS
+        } catch (_: ResourceNotFoundException) {
+            false
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (exception: Exception) {
+            Timber.w(exception, "Could not check whether draft %s was submitted", logicalId)
+            false
+        }
+    }
+
+    /** Finishes photo changes that were interrupted. Returns false when there were none. */
+    private suspend fun recoverPendingPhotos(parser: IParser, owner: DraftOwner): Boolean {
+        val filesDir =
+            runCatching { sharedPreferencesHelper.context.filesDir }.getOrNull() ?: return false
+        val pendingPhotoOperationStore = PendingPhotoOperationStore(filesDir)
+        if (pendingPhotoOperationStore.readAll().isEmpty()) return false
+        try {
+            PhotoHandoffReconciler(
+                fhirEngine = fhirEngine,
+                defaultRepository = registerRepository,
+                sharedPreferencesHelper = sharedPreferencesHelper,
+                parser = parser,
+                pendingPhotoOperationStore = pendingPhotoOperationStore,
+                pendingCaptureStore = PendingCaptureStore(filesDir, pendingPhotoOperationStore),
+                deleteFileByUri = { fileLocation ->
+                    runCatching {
+                        sharedPreferencesHelper.context.contentResolver.delete(
+                            android.net.Uri.parse(fileLocation),
+                            null,
+                            null,
+                        )
+                    }
+                },
+            )
+                .reconcileAllForOwner(owner.userName, owner.tenantCode, owner.siteUrl)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (exception: Exception) {
+            Timber.e(exception, "Could not recover pending draft photos")
+        }
+        return true
     }
 
     private suspend fun loadAllUnSyncedPatients(): List<Patient2> =
@@ -1940,42 +2057,52 @@ constructor(
             }
         if (submittedLogicalId.isBlank()) return
 
-        _allSavedDraftResponseStateFlow.value =
-            _allSavedDraftResponseStateFlow.value.filterNot {
-                it.id?.extractLogicalIdUuid() == submittedLogicalId
-            }
+        dropFromDraftsList(submittedLogicalId)
 
         viewModelScope.launch(dispatcherProvider.io()) {
-            try {
-                val parser = FhirContext.forR4Cached().newJsonParser()
-                DraftsUtils.removeDrafts(
-                    sharedPreferencesHelper = sharedPreferencesHelper,
-                    parser = parser,
-                    resourceIds = listOf(submittedLogicalId),
-                )
-            } catch (exception: Exception) {
-                Timber.e(
-                    exception,
-                    "Failed to remove submitted draft $submittedLogicalId from SharedPreferences",
-                )
-            }
+            DraftStorageGate.withDraftLock(submittedLogicalId) {
+                DraftStorageGate.invalidateDraft(submittedLogicalId)
+                runCatching { sharedPreferencesHelper.context.filesDir }.getOrNull()?.let { filesDir ->
+                    PendingPhotoOperationStore(filesDir).removeForDraft(submittedLogicalId)
+                }
+                try {
+                    val parser = FhirContext.forR4Cached().newJsonParser()
+                    DraftsUtils.removeDraftsChecked(
+                        sharedPreferencesHelper = sharedPreferencesHelper,
+                        parser = parser,
+                        resourceIds = listOf(submittedLogicalId),
+                    )
+                } catch (exception: Exception) {
+                    Timber.e(
+                        exception,
+                        "Failed to remove submitted draft $submittedLogicalId from SharedPreferences",
+                    )
+                }
 
-            // A draft held as an INPROGRESS QuestionnaireResponse in the engine has to go too,
-            // otherwise the next getAllDraftResponses() search brings it straight back. Only
-            // while it is still INPROGRESS, though — the submitted case reuses the draft's id,
-            // so [deleteDraftFromRepository] refuses once the response has been completed.
-            try {
-                deleteDraftFromRepository(submittedLogicalId)
-            } catch (exception: Exception) {
-                Timber.e(
-                    exception,
-                    "Failed to delete submitted draft $submittedLogicalId from the engine",
-                )
+                // A draft held as an INPROGRESS QuestionnaireResponse in the engine has to go too,
+                // otherwise the next getAllDraftResponses() search brings it straight back. Only
+                // while it is still INPROGRESS, though — the submitted case reuses the draft's id,
+                // so [deleteDraftFromRepository] refuses once the response has been completed.
+                try {
+                    deleteDraftFromRepository(submittedLogicalId)
+                } catch (exception: Exception) {
+                    Timber.e(
+                        exception,
+                        "Failed to delete submitted draft $submittedLogicalId from the engine",
+                    )
+                }
             }
 
             // Refresh to sync UI state with storage.
             getAllDraftResponses()
         }
+    }
+
+    private fun dropFromDraftsList(logicalId: String) {
+        fun List<QuestionnaireResponse>.withoutDraft() =
+            filterNot { it.id?.extractLogicalIdUuid() == logicalId }
+        listedEngineDrafts = listedEngineDrafts.withoutDraft()
+        _allSavedDraftResponseStateFlow.value = _allSavedDraftResponseStateFlow.value.withoutDraft()
     }
 
     /** Forgets the opened draft without deleting it — the user backed out instead of submitting. */
@@ -2011,17 +2138,22 @@ constructor(
     fun softDeleteDraft(resourceId: String) {
         viewModelScope.launch(dispatcherProvider.io()) {
             try {
-                val parser = FhirContext.forR4Cached().newJsonParser()
-                val removedFromPrefs =
-                    DraftsUtils.removeDrafts(
+                val logicalId = resourceId.extractLogicalIdUuid()
+                DraftStorageGate.withDraftLock(logicalId) {
+                    DraftStorageGate.invalidateDraft(logicalId)
+                    runCatching { sharedPreferencesHelper.context.filesDir }.getOrNull()?.let { filesDir ->
+                        PendingPhotoOperationStore(filesDir).removeForDraft(logicalId)
+                    }
+                    val parser = FhirContext.forR4Cached().newJsonParser()
+                    DraftsUtils.removeDraftsChecked(
                         sharedPreferencesHelper = sharedPreferencesHelper,
                         parser = parser,
-                        resourceIds = listOf(resourceId),
+                        resourceIds = listOf(logicalId),
                     )
-                if (!removedFromPrefs) {
-                    deleteDraftFromRepository(resourceId)
+                    deleteDraftFromRepository(logicalId)
+                    clearOpenedDraftIfMatches(logicalId)
                 }
-                clearOpenedDraftIfMatches(resourceId)
+                dropFromDraftsList(logicalId)
                 refreshData()
             } catch (exception: Exception) {
                 Timber.e(exception, "An error occurred while softDeleteDraft")
@@ -2336,6 +2468,12 @@ constructor(
     fun setPermissionGranted(value: Boolean) {
         _permissionGranted.value = value
     }
+}
+
+enum class DraftsLoadState {
+    LOADING,
+    LOADED,
+    FAILED,
 }
 
 enum class DocumentReferenceCaseType(val label: String) {

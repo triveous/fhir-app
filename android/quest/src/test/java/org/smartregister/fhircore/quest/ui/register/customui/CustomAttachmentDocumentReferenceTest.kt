@@ -255,4 +255,15 @@ class CustomAttachmentDocumentReferenceTest {
 
     assertTrue(first.id != second.id)
   }
+
+  @Test
+  fun `createDocumentReference reuses explicit documentId for idempotent handoff recovery`() {
+    val uri = mockk<android.net.Uri>()
+    coEvery { uri.toString() } returns "content://pkg.fileprovider/files/IMG_reused.jpeg"
+
+    val doc = CustomAttachmentViewHolderFactory.createDocumentReference(uri, "image/jpeg", documentId = docId)
+
+    assertEquals(docId, doc.id)
+    assertEquals(DocumentReferenceCaseType.DRAFT.name, doc.description)
+  }
 }

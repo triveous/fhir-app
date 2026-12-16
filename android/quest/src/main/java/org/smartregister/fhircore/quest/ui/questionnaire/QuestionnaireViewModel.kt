@@ -17,6 +17,7 @@
 package org.smartregister.fhircore.quest.ui.questionnaire
 
 import android.content.Context
+import android.net.Uri
 import android.widget.Toast
 import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.LiveData
@@ -37,8 +38,8 @@ import com.google.android.fhir.search.search
 import com.google.android.fhir.workflow.FhirOperator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.hl7.fhir.r4.context.IWorkerContext
@@ -104,13 +105,14 @@ import org.smartregister.fhircore.engine.util.fhirpath.FhirPathDataExtractor
 import org.smartregister.fhircore.engine.util.helper.TransformSupportServices
 import org.smartregister.fhircore.quest.R
 
+import org.smartregister.fhircore.quest.camerax.PendingCaptureStore
+import org.smartregister.fhircore.quest.camerax.PendingPhotoOperationStore
 import org.smartregister.fhircore.quest.util.AI_RESULT_SUFFIX
 import org.smartregister.fhircore.quest.util.CASE_LEVEL_AI_MODEL_LINK_ID
 import org.smartregister.fhircore.quest.util.CASE_LEVEL_AI_RULE_LINK_ID
 import org.smartregister.fhircore.quest.util.CONFIDENCE_PERCENTAGE_URL
+import org.smartregister.fhircore.quest.util.DraftMutationResult
 import org.smartregister.fhircore.quest.util.DraftsUtils
-import org.smartregister.fhircore.quest.util.DraftsUtils.getAllDraftsJsonFromSharedPreferences
-import org.smartregister.fhircore.quest.util.DraftsUtils.parseDraftResponses
 import org.smartregister.fhircore.quest.util.REFER_CASE_URL
 import org.smartregister.fhircore.quest.util.SUSPICIOUS_NON_SUSPICIOUS_URL
 import org.smartregister.fhircore.quest.ml.ActiveAiModel
@@ -191,6 +193,7 @@ constructor(
   var submissionIdTypes: List<IdType>? = null
   var submissionQRResult: QuestionnaireResponse? = null
   var screeningId: String? = null
+  var activeDraftLogicalId: String? = null
 
   private val _isDraftSaved = MutableLiveData<Boolean>(false)
 
@@ -204,25 +207,66 @@ constructor(
     SAVING_DRAFT,
   }
 
-  /**
-   * A questionnaire session must end in exactly one way — the case is submitted, or a draft is
-   * saved. This single CAS-guarded latch is shared by both terminal paths so they can never both
-   * run, which guards two races seen in the field:
-   * - double-tapping submit, where each tap re-ran extraction and saved a brand new Patient, or
-   *   re-submitting an already-saved form, e.g. after navigating back from the AI result screen;
-   * - pressing back while a submission is in flight, which saved a draft *alongside* the submitted
-   *   case. Reopening that draft and submitting it registered the case a second time with its
-   *   screening images missing, because the first submission had already flipped those
-   *   DocumentReferences to SUBMITTED and the sync worker had since purged them locally — so
-   *   [reconcileDocumentReferencesForSubmission] dropped the now-dangling answers.
-   *
-   * Only reset when a submission fails before any resource is saved, so the user can retry.
-   */
   private val sessionOutcome = AtomicReference(SessionOutcome.NONE)
+  private val hasLiveSubmissionJob = AtomicBoolean(false)
+
+  @Volatile private var draftSessionEligible: Boolean = true
+  @Volatile private var hasSessionBaseline: Boolean = false
+
+  @VisibleForTesting
+  internal var pendingPhotoOperationStoreProvider: () -> PendingPhotoOperationStore? = {
+    runCatching { sharedPreferencesHelper.context.filesDir }
+      .getOrNull()
+      ?.let { PendingPhotoOperationStore(it) }
+  }
+
+  @VisibleForTesting
+  internal var pendingCaptureStoreProvider: () -> PendingCaptureStore? = {
+    val opsStore = pendingPhotoOperationStoreProvider()
+    if (opsStore != null) {
+      runCatching { sharedPreferencesHelper.context.filesDir }
+        .getOrNull()
+        ?.let { PendingCaptureStore(it, opsStore) }
+    } else {
+      null
+    }
+  }
+
+  private val draftAutosaveCoordinator: DraftAutosaveCoordinator by lazy {
+    DraftAutosaveCoordinator(
+      scope = viewModelScope,
+      dispatcherProvider = dispatcherProvider,
+      isEligibleNow = { isCoordinatorSessionEligibleNow() },
+      evaluateWorthiness = { response, fingerprint, baselineFingerprint, hasPersistedDraft, openedFromExistingDraft ->
+        evaluateDraftWorthiness(
+          response = response,
+          fingerprint = fingerprint,
+          baselineFingerprint = baselineFingerprint,
+          hasPersistedDraft = hasPersistedDraft,
+          openedFromExistingDraft = openedFromExistingDraft,
+        )
+      },
+      persistBlock = { response, session, deleteEmptyDraft ->
+        persistDraftSerialized(
+          questionnaireResponse = response,
+          session = session,
+          deleteEmptyDraft = deleteEmptyDraft,
+        )
+      },
+    )
+  }
+
+  internal val draftAutosaveStatus: StateFlow<DraftAutosaveStatus>
+    get() = draftAutosaveCoordinator.status
 
   /** Returns true if the caller acquired the (single) submission slot for this session. */
-  fun tryStartSubmission(): Boolean =
-    sessionOutcome.compareAndSet(SessionOutcome.NONE, SessionOutcome.SUBMITTING)
+  fun tryStartSubmission(): Boolean {
+    val acquired = sessionOutcome.compareAndSet(SessionOutcome.NONE, SessionOutcome.SUBMITTING)
+    if (acquired) {
+      hasLiveSubmissionJob.set(true)
+    }
+    return acquired
+  }
 
   /** Returns true if the caller acquired the (single) draft-save slot for this session. */
   fun tryStartDraftSave(): Boolean =
@@ -236,12 +280,19 @@ constructor(
 
   fun isDraftSaveInProgress(): Boolean = sessionOutcome.get() == SessionOutcome.SAVING_DRAFT
 
+  fun hasLiveSubmissionInThisProcess(): Boolean = hasLiveSubmissionJob.get()
+
   fun markSubmissionInFlightFromRecreation() {
     sessionOutcome.set(SessionOutcome.SUBMITTING)
   }
 
   fun allowSubmissionRetry() {
+    hasLiveSubmissionJob.set(false)
     sessionOutcome.set(SessionOutcome.NONE)
+  }
+
+  fun allowDraftSaveRetry() {
+    sessionOutcome.compareAndSet(SessionOutcome.SAVING_DRAFT, SessionOutcome.NONE)
   }
 
   /**
@@ -529,6 +580,7 @@ constructor(
       }
 
       currentQuestionnaireResponse.processMetadata(questionnaire, questionnaireConfig, context)
+      DraftsUtils.stripDraftOwnershipExtensions(currentQuestionnaireResponse)
 
       val bundle =
         performExtraction(
@@ -1183,6 +1235,10 @@ constructor(
     item: QuestionnaireResponse.QuestionnaireResponseItemComponent,
   ): Boolean = item.hasAnyAnswer()
 
+  private fun QuestionnaireResponse.QuestionnaireResponseItemComponent.hasAnyRealAnswer(): Boolean =
+    answer.any { it.hasRealValue() || it.item.any { child -> child.hasAnyRealAnswer() } } ||
+      item.any { it.hasAnyRealAnswer() }
+
   /** Depth-first lookup of the first item carrying [linkId], or null when the form has no such item. */
   private fun findItemByLinkId(
     items: List<QuestionnaireResponse.QuestionnaireResponseItemComponent>,
@@ -1216,6 +1272,176 @@ constructor(
     }
   }
 
+  @VisibleForTesting
+  internal fun evaluateDraftWorthiness(
+    response: QuestionnaireResponse,
+    fingerprint: String,
+    baselineFingerprint: String?,
+    hasPersistedDraft: Boolean,
+    openedFromExistingDraft: Boolean,
+  ): DraftWorthiness =
+    when {
+      baselineFingerprint != null -> {
+        if (fingerprint == baselineFingerprint) {
+          if (hasPersistedDraft) DraftWorthiness.DELETE_EMPTY else DraftWorthiness.SKIP
+        } else {
+          DraftWorthiness.SAVE
+        }
+      }
+      openedFromExistingDraft -> {
+        if (response.item.any { it.hasAnyRealAnswer() }) {
+          DraftWorthiness.SAVE
+        } else if (hasPersistedDraft) {
+          DraftWorthiness.DELETE_EMPTY
+        } else {
+          DraftWorthiness.SKIP
+        }
+      }
+      else -> {
+        if (hasDraftWorthyData(response)) DraftWorthiness.SAVE else DraftWorthiness.SKIP
+      }
+    }
+
+  private fun currentOwnerSiteUrl(): String? =
+    runCatching { sharedPreferencesHelper.getFhirBaseUrlWithoutDefaultValue() }.getOrNull()
+
+  private fun currentOwnerTenantCode(): String? =
+    runCatching { sharedPreferencesHelper.getTenantCode() }.getOrNull()
+
+  private fun isCoordinatorSessionEligibleNow(): Boolean {
+    if (!draftSessionEligible || isSubmissionInFlight()) return false
+    val session = draftAutosaveCoordinator.currentSession() ?: return false
+    if (!session.isEligible) return false
+    val currentUser = getUserName()
+    if (session.practitionerUserId.isNotBlank() &&
+      currentUser.isNotBlank() &&
+      session.practitionerUserId != currentUser
+    ) {
+      return false
+    }
+    val currentTenant = currentOwnerTenantCode()?.trim()?.takeIf { it.isNotBlank() }
+    val sessionTenant = session.tenantCode?.trim()?.takeIf { it.isNotBlank() }
+    if (sessionTenant != null && currentTenant != null && sessionTenant != currentTenant) {
+      return false
+    }
+    val currentSite = currentOwnerSiteUrl()?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+    val sessionSite = session.siteUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+    if (sessionSite != null && currentSite != null && sessionSite != currentSite) {
+      return false
+    }
+    return true
+  }
+
+  fun configureDraftAutosaveSession(
+    draftLogicalId: String,
+    questionnaireId: String,
+    openedFromExistingDraft: Boolean,
+    isEligible: Boolean,
+  ) {
+    val normalizedId = draftLogicalId.extractLogicalIdUuid()
+    activeDraftLogicalId = normalizedId
+    draftSessionEligible = isEligible
+    val existing = draftAutosaveCoordinator.currentSession()
+    if (existing != null &&
+      existing.normalizedDraftId == normalizedId &&
+      existing.isEligible == isEligible
+    ) {
+      return
+    }
+    hasSessionBaseline = false
+    draftAutosaveCoordinator.configureSession(
+      session =
+        DraftSessionContext(
+          draftLogicalId = normalizedId,
+          questionnaireId = questionnaireId,
+          practitionerUserId = getUserName(),
+          tenantCode = currentOwnerTenantCode(),
+          siteUrl = currentOwnerSiteUrl(),
+          isEligible = isEligible,
+        ),
+      openedFromExistingDraft = openedFromExistingDraft,
+    )
+  }
+
+  fun hasSessionBaselineCaptured(): Boolean = hasSessionBaseline
+
+  suspend fun captureInitialDraftBaseline(response: QuestionnaireResponse) {
+    draftAutosaveCoordinator.captureBaseline(response)
+    hasSessionBaseline = true
+  }
+
+  fun enqueueAutosaveSnapshot(response: QuestionnaireResponse): Long =
+    draftAutosaveCoordinator.enqueue(response)
+
+  internal suspend fun flushAutosave(
+    response: QuestionnaireResponse?,
+    verifier: ((QuestionnaireResponse) -> Boolean)? = null,
+    forceCheckDisk: Boolean = false,
+  ): DraftSaveResult =
+    draftAutosaveCoordinator.flushAndWait(
+      response = response,
+      verifier = verifier,
+      forceCheckDisk = forceCheckDisk,
+    )
+
+  internal suspend fun saveDraftOnBack(response: QuestionnaireResponse): DraftSaveResult {
+    ensureCoordinatorSessionForResponse(response)
+    return draftAutosaveCoordinator.flushAndWait(
+      response = response,
+      forceCheckDisk = true,
+      allowWhileFrozen = true,
+    )
+  }
+
+  suspend fun prepareCoordinatorForSubmission() {
+    draftAutosaveCoordinator.freezeAndDrainForSubmission()
+  }
+
+  internal suspend fun saveFinalPreSubmitCheckpoint(response: QuestionnaireResponse): DraftSaveResult {
+    ensureCoordinatorSessionForResponse(response)
+    val session = draftAutosaveCoordinator.currentSession()
+      ?: return DraftSaveResult(DraftPersistOutcome.INELIGIBLE, 0L)
+    val outcome =
+      withContext(dispatcherProvider.io()) {
+        DraftStorageGate.withDraftLock(session.normalizedDraftId) {
+          persistDraftSerialized(
+            questionnaireResponse = response,
+            session = session,
+            deleteEmptyDraft = false,
+            allowDuringPreSubmit = true,
+          )
+        }
+      }
+    return DraftSaveResult(outcome = outcome, revision = 0L)
+  }
+
+  fun resumeCoordinatorAfterTerminalCancel() {
+    draftAutosaveCoordinator.resumeAfterTerminalCancel()
+  }
+
+  fun hasSavedDraftInSession(): Boolean = draftAutosaveCoordinator.hasSavedInSession()
+
+  fun hasPersistedDraft(): Boolean = draftAutosaveCoordinator.hasPersistedDraft()
+
+  private fun ensureCoordinatorSessionForResponse(response: QuestionnaireResponse) {
+    val targetId =
+      response.id?.extractLogicalIdUuid()?.takeIf { it.isNotBlank() }
+        ?: activeDraftLogicalId?.extractLogicalIdUuid()?.takeIf { it.isNotBlank() }
+        ?: UUID.randomUUID().toString()
+    if (response.id.isNullOrBlank()) {
+      response.id = targetId
+    }
+    val existing = draftAutosaveCoordinator.currentSession()
+    if (existing == null || existing.normalizedDraftId != targetId) {
+      configureDraftAutosaveSession(
+        draftLogicalId = targetId,
+        questionnaireId = response.questionnaire?.substringAfterLast("/") ?: "",
+        openedFromExistingDraft = false,
+        isEligible = true,
+      )
+    }
+  }
+
   /**
    * Saves [questionnaireResponse] as a draft, provided the user actually entered something — see
    * [hasDraftWorthyData].
@@ -1233,7 +1459,16 @@ constructor(
     viewModelScope.launch {
       var saved = false
       try {
-        saved = persistDraft(questionnaireResponse)
+        ensureCoordinatorSessionForResponse(questionnaireResponse)
+        val result =
+          draftAutosaveCoordinator.flushAndWait(
+            response = questionnaireResponse,
+            forceCheckDisk = true,
+            allowWhileFrozen = true,
+          )
+        saved =
+          result.outcome == DraftPersistOutcome.SAVED ||
+            (result.outcome == DraftPersistOutcome.UNCHANGED && draftAutosaveCoordinator.hasPersistedDraft())
       } finally {
         // Settled either way: the caller is holding a modal progress dialog open until it hears
         // back, so this has to run on every path — including a failure inside persistDraft.
@@ -1243,92 +1478,252 @@ constructor(
     }
   }
 
-  /** Returns true when a draft was actually written. */
-  private suspend fun persistDraft(questionnaireResponse: QuestionnaireResponse): Boolean {
-      val questionnaireHasAnswer = hasDraftWorthyData(questionnaireResponse)
-      if (!questionnaireHasAnswer) {
-        Timber.i("Nothing entered on the questionnaire; not saving an empty draft")
-        return false
-      }
-      return try {
-          val ref = Reference().apply { reference =  "Practitioner/${getUserName()}"}
-          // set author
-          questionnaireResponse.author = ref
-          questionnaireResponse.id =
-            questionnaireResponse.id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-          questionnaireResponse.meta.lastUpdated = Date()
-          val targetLogicalId = questionnaireResponse.id.extractLogicalIdUuid()
+  /** Single serialized draft persistence implementation shared across automatic, background and explicit saves. */
+  @VisibleForTesting
+  internal suspend fun persistDraftSerialized(
+    questionnaireResponse: QuestionnaireResponse,
+    session: DraftSessionContext,
+    deleteEmptyDraft: Boolean = false,
+    allowDuringPreSubmit: Boolean = false,
+  ): DraftPersistOutcome {
+    if (!allowDuringPreSubmit && isSubmissionInFlight()) {
+      return DraftPersistOutcome.SUPERSEDED
+    }
+    val currentUser = getUserName()
+    if (session.practitionerUserId.isNotBlank() &&
+      currentUser.isNotBlank() &&
+      session.practitionerUserId != currentUser
+    ) {
+      return DraftPersistOutcome.INELIGIBLE
+    }
 
-          val userName = getUserName()
-          val existingEngineResponse =
-            try {
-              fhirEngine.get(ResourceType.QuestionnaireResponse, targetLogicalId) as? QuestionnaireResponse
-            } catch (_: ResourceNotFoundException) {
-              null
-            }
-          if (existingEngineResponse != null) {
-            if (
-              existingEngineResponse.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS &&
-                (existingEngineResponse.author?.reference?.substringAfter("/") ?: "").equals(userName, false)
-            ) {
-              defaultRepository.addOrUpdate(addMandatoryTags = true, resource = questionnaireResponse)
-              return true
-            }
-            if (existingEngineResponse.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
-              Timber.i(
-                "QuestionnaireResponse %s is %s, not INPROGRESS; skipping draft overwrite",
-                targetLogicalId,
-                existingEngineResponse.status,
-              )
-              return false
-            }
-          }
-          DraftsUtils.upsertDraft(
+    val targetLogicalId =
+      session.normalizedDraftId.ifBlank {
+        questionnaireResponse.id?.extractLogicalIdUuid()?.takeIf { it.isNotBlank() }
+          ?: UUID.randomUUID().toString()
+      }
+
+    val detached =
+      questionnaireResponse.copy().apply {
+        id = targetLogicalId
+        status = QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS
+        meta.lastUpdated = Date()
+        DraftsUtils.stampDraftOwnership(
+          response = this,
+          practitionerUserId = session.practitionerUserId.ifBlank { currentUser },
+          tenantCode = session.tenantCode,
+          siteUrl = session.siteUrl,
+        )
+      }
+
+    return try {
+      val existingEngineResponse =
+        try {
+          fhirEngine.get(ResourceType.QuestionnaireResponse, targetLogicalId) as? QuestionnaireResponse
+        } catch (_: ResourceNotFoundException) {
+          null
+        }
+
+      if (deleteEmptyDraft) {
+        val prefsRemoval =
+          DraftsUtils.removeDraftsChecked(
             sharedPreferencesHelper = sharedPreferencesHelper,
             parser = parser,
-            questionnaireResponse = questionnaireResponse,
+            resourceIds = listOf(targetLogicalId),
           )
-          true
-        }catch (exception: Exception){
-          Timber.e(exception, "An error occurred while saveDraftQuestionnaire")
-          false
+        if (prefsRemoval == DraftMutationResult.CORRUPT_BUNDLE ||
+          prefsRemoval == DraftMutationResult.WRITE_FAILED
+        ) {
+          return DraftPersistOutcome.FAILED
         }
+        if (existingEngineResponse != null) {
+          if (existingEngineResponse.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
+            return DraftPersistOutcome.INELIGIBLE
+          }
+          if (!DraftsUtils.matchesOwner(
+              existingEngineResponse,
+              session.practitionerUserId,
+              session.tenantCode,
+              session.siteUrl,
+            )
+          ) {
+            return DraftPersistOutcome.INELIGIBLE
+          }
+          defaultRepository.delete(
+            resourceType = ResourceType.QuestionnaireResponse,
+            resourceId = targetLogicalId,
+            softDelete = false,
+          )
+        }
+        return DraftPersistOutcome.SAVED
+      }
+
+      if (existingEngineResponse != null) {
+        if (existingEngineResponse.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
+          Timber.i(
+            "QuestionnaireResponse %s is %s, not INPROGRESS; skipping draft overwrite",
+            targetLogicalId,
+            existingEngineResponse.status,
+          )
+          return DraftPersistOutcome.INELIGIBLE
+        }
+        if (!DraftsUtils.matchesOwner(
+            existingEngineResponse,
+            session.practitionerUserId,
+            session.tenantCode,
+            session.siteUrl,
+          )
+        ) {
+          Timber.w(
+            "QuestionnaireResponse %s belongs to another owner; refusing draft overwrite or preference fallback",
+            targetLogicalId,
+          )
+          return DraftPersistOutcome.INELIGIBLE
+        }
+        defaultRepository.addOrUpdate(addMandatoryTags = true, resource = detached)
+        return DraftPersistOutcome.SAVED
+      }
+
+      when (
+        DraftsUtils.upsertDraftChecked(
+          sharedPreferencesHelper = sharedPreferencesHelper,
+          parser = parser,
+          questionnaireResponse = detached,
+        )
+      ) {
+        DraftMutationResult.SAVED -> DraftPersistOutcome.SAVED
+        DraftMutationResult.CORRUPT_BUNDLE,
+        DraftMutationResult.WRITE_FAILED,
+        DraftMutationResult.REMOVED,
+        DraftMutationResult.NOT_FOUND, -> DraftPersistOutcome.FAILED
+      }
+    } catch (cancellation: CancellationException) {
+      throw cancellation
+    } catch (exception: Exception) {
+      Timber.e(exception, "An error occurred while persisting draft %s", targetLogicalId)
+      DraftPersistOutcome.FAILED
+    }
   }
 
   /**
-   * Silently persists the current in-progress draft when the Activity stops (e.g. screen lock or
-   * backgrounding), without changing [sessionOutcome] or locking back-press/submission.
+   * Flushes the current in-progress draft when the Activity pauses/stops (e.g. screen lock or
+   * backgrounding) through the serialized coordinator without locking back-press/submission.
    */
   fun autosaveDraftForBackground(questionnaireResponse: QuestionnaireResponse) {
     if (isSubmissionInFlight() || isDraftSaveInProgress()) return
-    viewModelScope.launch(dispatcherProvider.io() + NonCancellable) {
+    ensureCoordinatorSessionForResponse(questionnaireResponse)
+    draftAutosaveCoordinator.enqueue(questionnaireResponse)
+  }
+
+  suspend fun isResponseAlreadyCompleted(logicalId: String?): Boolean {
+    val targetLogicalId = logicalId?.extractLogicalIdUuid()?.takeIf { it.isNotBlank() } ?: return false
+    return withContext(dispatcherProvider.io()) {
       try {
-        persistDraft(questionnaireResponse)
+        val stored =
+          fhirEngine.get(ResourceType.QuestionnaireResponse, targetLogicalId) as? QuestionnaireResponse
+        stored != null && stored.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS
+      } catch (_: ResourceNotFoundException) {
+        false
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (exception: Exception) {
-        Timber.w(exception, "Failed to autosave draft on background/screen lock")
+        Timber.w(exception, "Error checking completion status for %s", targetLogicalId)
+        false
+      }
+    }
+  }
+
+  internal suspend fun reconcilePendingPhotoOperations(
+    draftLogicalId: String,
+    deleteFileByUri: (String) -> Unit = { fileLocation ->
+      runCatching {
+        sharedPreferencesHelper.context.contentResolver.delete(Uri.parse(fileLocation), null, null)
+      }
+    },
+  ): PhotoReconciliationReport {
+    val opsStore = pendingPhotoOperationStoreProvider() ?: return PhotoReconciliationReport()
+    val captureStore = pendingCaptureStoreProvider() ?: return PhotoReconciliationReport()
+    return withContext(dispatcherProvider.io()) {
+      PhotoHandoffReconciler(
+        fhirEngine = fhirEngine,
+        defaultRepository = defaultRepository,
+        sharedPreferencesHelper = sharedPreferencesHelper,
+        parser = parser,
+        pendingPhotoOperationStore = opsStore,
+        pendingCaptureStore = captureStore,
+        deleteFileByUri = deleteFileByUri,
+      )
+        .reconcileForDraft(
+          draftLogicalId = draftLogicalId,
+          practitionerUserId = getUserName(),
+          tenantCode = currentOwnerTenantCode(),
+          siteUrl = currentOwnerSiteUrl(),
+        )
+    }
+  }
+
+  suspend fun isDocumentReferencedInSavedDrafts(documentReferenceId: String): Boolean {
+    if (documentReferenceId.isBlank()) return false
+    val opsStore = pendingPhotoOperationStoreProvider()
+    val captureStore = pendingCaptureStoreProvider()
+    return withContext(dispatcherProvider.io()) {
+      if (opsStore != null && captureStore != null) {
+        PhotoHandoffReconciler(
+          fhirEngine = fhirEngine,
+          defaultRepository = defaultRepository,
+          sharedPreferencesHelper = sharedPreferencesHelper,
+          parser = parser,
+          pendingPhotoOperationStore = opsStore,
+          pendingCaptureStore = captureStore,
+          deleteFileByUri = {},
+        )
+          .isDocumentReferencedAnywhere(documentReferenceId, getUserName())
+      } else {
+        DraftsUtils.isDocumentReferencedInAnyDraft(
+          sharedPreferencesHelper = sharedPreferencesHelper,
+          parser = parser,
+          documentReferenceId = documentReferenceId,
+        )
       }
     }
   }
 
   /**
    * Loads the latest saved/autosaved draft JSON by [logicalId] for process-death restoration.
-   * Checks SharedPreferences first, then falls back to an INPROGRESS response in FhirEngine.
+   * Rejects already-completed responses and verifies draft ownership before returning.
    */
   suspend fun loadDraftJsonByLogicalId(logicalId: String?): String? {
     val targetLogicalId = logicalId?.extractLogicalIdUuid()?.takeIf { it.isNotBlank() } ?: return null
     return withContext(dispatcherProvider.io()) {
-      DraftsUtils.findDraftByLogicalId(sharedPreferencesHelper, parser, targetLogicalId)?.let {
-        return@withContext parser.encodeResourceToString(it)
-      }
       val engineDraft =
         try {
           fhirEngine.get(ResourceType.QuestionnaireResponse, targetLogicalId) as? QuestionnaireResponse
         } catch (_: ResourceNotFoundException) {
           null
         }
-      if (engineDraft?.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
+      if (engineDraft != null &&
+        engineDraft.status != QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS
+      ) {
+        return@withContext null
+      }
+
+      val userName = getUserName()
+      val tenantCode = currentOwnerTenantCode()
+      val siteUrl = currentOwnerSiteUrl()
+
+      DraftsUtils.findDraftByLogicalIdForOwner(
+        sharedPreferencesHelper = sharedPreferencesHelper,
+        parser = parser,
+        resourceId = targetLogicalId,
+        practitionerUserId = userName,
+        tenantCode = tenantCode,
+        siteUrl = siteUrl,
+      )
+        ?.let { return@withContext parser.encodeResourceToString(it) }
+
+      if (engineDraft?.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS &&
+        DraftsUtils.matchesOwner(engineDraft, userName, tenantCode, siteUrl)
+      ) {
         return@withContext parser.encodeResourceToString(engineDraft)
       }
       null
@@ -1337,8 +1732,8 @@ constructor(
 
   /**
    * Removes the draft that [submittedResponseId] / [draftResourceId] came from right after
-   * [saveExtractedResources] commits, so a crash or process kill before returning to the register
-   * can never leave a stale draft behind — while a crash *before* commit preserves the draft.
+   * [saveExtractedResources] commits, under the same per-draft ordering gate, so a late save or
+   * process kill before returning to the register can never leave or recreate a stale draft.
    */
   internal suspend fun removeSubmittedDraft(
     submittedResponseId: String?,
@@ -1351,36 +1746,42 @@ constructor(
         .distinct()
     if (idsToRemove.isEmpty()) return
 
-    withContext(dispatcherProvider.io()) {
-      try {
-        DraftsUtils.removeDrafts(
-          sharedPreferencesHelper = sharedPreferencesHelper,
-          parser = parser,
-          resourceIds = idsToRemove,
-        )
-      } catch (exception: Exception) {
-        Timber.e(exception, "Failed to remove submitted draft $idsToRemove from SharedPreferences")
-      }
+    val opsStore = pendingPhotoOperationStoreProvider()
 
+    withContext(dispatcherProvider.io()) {
       idsToRemove.forEach { logicalId ->
-        try {
-          val stored =
-            try {
-              fhirEngine.get(ResourceType.QuestionnaireResponse, logicalId) as? QuestionnaireResponse
-            } catch (_: ResourceNotFoundException) {
-              null
-            }
-          if (stored != null && stored.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
-            defaultRepository.delete(
-              resourceType = ResourceType.QuestionnaireResponse,
-              resourceId = logicalId,
-              softDelete = false,
+        DraftStorageGate.withDraftLock(logicalId) {
+          DraftStorageGate.invalidateDraft(logicalId)
+          opsStore?.removeForDraft(logicalId)
+          try {
+            DraftsUtils.removeDraftsChecked(
+              sharedPreferencesHelper = sharedPreferencesHelper,
+              parser = parser,
+              resourceIds = listOf(logicalId),
             )
+          } catch (exception: Exception) {
+            Timber.e(exception, "Failed to remove submitted draft $logicalId from SharedPreferences")
           }
-        } catch (cancellation: CancellationException) {
-          throw cancellation
-        } catch (exception: Exception) {
-          Timber.e(exception, "Failed to delete INPROGRESS draft $logicalId from engine")
+
+          try {
+            val stored =
+              try {
+                fhirEngine.get(ResourceType.QuestionnaireResponse, logicalId) as? QuestionnaireResponse
+              } catch (_: ResourceNotFoundException) {
+                null
+              }
+            if (stored != null && stored.status == QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS) {
+              defaultRepository.delete(
+                resourceType = ResourceType.QuestionnaireResponse,
+                resourceId = logicalId,
+                softDelete = false,
+              )
+            }
+          } catch (cancellation: CancellationException) {
+            throw cancellation
+          } catch (exception: Exception) {
+            Timber.e(exception, "Failed to delete INPROGRESS draft $logicalId from engine")
+          }
         }
       }
     }

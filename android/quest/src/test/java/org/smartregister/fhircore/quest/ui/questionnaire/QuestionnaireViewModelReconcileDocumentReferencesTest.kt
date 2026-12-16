@@ -37,6 +37,8 @@ import org.junit.Before
 import org.junit.Test
 import org.smartregister.fhircore.engine.util.UploadedDocumentReferenceLedger
 import org.smartregister.fhircore.quest.ui.register.patients.DocumentReferenceCaseType
+import org.smartregister.fhircore.quest.util.DRAFT_OWNER_SITE_EXTENSION_URL
+import org.smartregister.fhircore.quest.util.DRAFT_OWNER_TENANT_EXTENSION_URL
 
 /**
  * Pure unit tests for [QuestionnaireViewModel.reconcileDocumentReferencesForSubmission] — the
@@ -110,6 +112,24 @@ class QuestionnaireViewModelReconcileDocumentReferencesTest {
     assertEquals(DocumentReferenceCaseType.SUBMITTED.name, doc.description)
     coVerify(exactly = 0) { fhirEngine.update(any<DocumentReference>()) }
     assertEquals(1, response.imageItem("image-1").answer.size)
+  }
+
+  @Test
+  fun autosavedDraftWithOwnerExtensionsStillReconcilesDraftPhotoToSubmitted() {
+    val id = "doc-autosaved-1"
+    val doc = documentReference(id, DocumentReferenceCaseType.DRAFT.name)
+    coEvery { fhirEngine.get(ResourceType.DocumentReference, id) } returns doc
+    val response =
+      screeningResponse(imageItem("patient-screening-image-1", attachmentAnswer(id))).apply {
+        addExtension(DRAFT_OWNER_TENANT_EXTENSION_URL, StringType("t1"))
+        addExtension(DRAFT_OWNER_SITE_EXTENSION_URL, StringType("https://site.a"))
+      }
+
+    val result = runBlocking { viewModel.reconcileDocumentReferencesForSubmission(response) }
+
+    assertEquals(listOf(id), result.submittedDraftIds)
+    assertEquals(DocumentReferenceCaseType.SUBMITTED.name, doc.description)
+    assertEquals(1, response.imageItem("patient-screening-image-1").answer.size)
   }
 
   // ───────────────────────────── the 404 guard ─────────────────────────────

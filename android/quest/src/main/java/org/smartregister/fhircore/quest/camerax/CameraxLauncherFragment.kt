@@ -72,6 +72,12 @@ import org.pytorch.Tensor
 import org.pytorch.torchvision.TensorImageUtils
 import org.smartregister.fhircore.engine.util.extension.showToast
 import org.smartregister.fhircore.quest.R
+import org.smartregister.fhircore.quest.ui.register.customui.MODEL6_CONFIDENCE_URL
+import org.smartregister.fhircore.quest.ui.register.customui.MODEL6_PREDICTION_URL
+import org.smartregister.fhircore.quest.ui.register.customui.MODEL82_CONFIDENCE_URL
+import org.smartregister.fhircore.quest.ui.register.customui.MODEL82_PREDICTION_URL
+import org.smartregister.fhircore.quest.ui.register.customui.MODEL8_CONFIDENCE_URL
+import org.smartregister.fhircore.quest.ui.register.customui.MODEL8_PREDICTION_URL
 import org.smartregister.fhircore.quest.ui.register.customui.ZoomableImageView
 import org.smartregister.fhircore.quest.util.OpenCVUtils
 import timber.log.Timber
@@ -108,6 +114,9 @@ class CameraxLauncherFragment : DialogFragment() {
 
     @Inject
     lateinit var pendingCaptures: PendingCaptureStore
+
+    @Inject
+    lateinit var pendingPhotoOperations: PendingPhotoOperationStore
 
     @Inject
     lateinit var featureFlagUtil: FeatureFlagUtil
@@ -1117,11 +1126,22 @@ class CameraxLauncherFragment : DialogFragment() {
                 }
                 processCapturedImage(absolutePath, aiEnabled, coroutineContext[Job])
             }
+            val resultMap = processingResult?.resultMap?.takeIf { it.isNotEmpty() }
+            val resultExtras = cameraxViewModel.buildResultExtras(aiEnabled, resultMap)
+            val handoffOp = buildPendingPhotoOperationIfConfigured(File(absolutePath), aiEnabled, resultExtras)
+            if (handoffOp != null) {
+                val journaled = withContext(Dispatchers.IO) {
+                    pendingPhotoOperations.writeAtomic(handoffOp)
+                }
+                if (!journaled) {
+                    throw IOException("Could not record pending photo handoff operation")
+                }
+            }
+
             // Keep the rename and result publication together on the main thread so lifecycle
             // cancellation cannot interrupt the handoff after the file leaves the staging area.
             val acceptedFile = pendingCaptures.accept(File(absolutePath))
             processingResult?.reportInference?.invoke()
-            val resultMap = processingResult?.resultMap?.takeIf { it.isNotEmpty() }
 
             val captureResult = cameraxViewModel.preparePhotoCapture(
                 absolutePath = acceptedFile.absolutePath,
@@ -1136,6 +1156,10 @@ class CameraxLauncherFragment : DialogFragment() {
             setFragmentResult(CAMERA_RESULT_KEY, Bundle().apply {
                 putString(CAMERA_RESULT_URI_KEY, captureResult.uri)
                 captureResult.stringExtras.forEach { (key, value) -> putString(key, value) }
+                handoffOp?.let { op ->
+                    putString(CAMERA_RESULT_OPERATION_ID, op.operationId)
+                    op.intendedDocumentId?.let { putString(CAMERA_RESULT_DOCUMENT_ID, it) }
+                }
                 putBoolean(CAMERA_RESULT_KEY, true)
             })
             activity?.showToast(captureResult.toastMessage, Toast.LENGTH_SHORT)
@@ -1166,6 +1190,61 @@ class CameraxLauncherFragment : DialogFragment() {
         }
     }
 
+    private fun buildPendingPhotoOperationIfConfigured(
+        stagedFile: File,
+        aiEnabled: Boolean,
+        resultExtras: Map<String, String>,
+    ): PendingPhotoOperation? {
+        val args = arguments ?: return null
+        val draftId = args.getString(ARG_HANDOFF_DRAFT_ID)?.takeIf { it.isNotBlank() } ?: return null
+        val operationId = args.getString(ARG_HANDOFF_OPERATION_ID)?.takeIf { it.isNotBlank() } ?: return null
+        val intendedDocId = args.getString(ARG_HANDOFF_INTENDED_DOC_ID)?.takeIf { it.isNotBlank() } ?: return null
+        val linkId = args.getString(ARG_HANDOFF_LINK_ID)?.takeIf { it.isNotBlank() } ?: return null
+        val prevDocId = args.getString(ARG_HANDOFF_PREV_DOC_ID)?.takeIf { it.isNotBlank() }
+
+        val modelExtras = mutableMapOf<String, String>()
+        if (aiEnabled) {
+            resultExtras[CAMERA_MODEL6_PREDICTION_KEY]?.takeIf { it.isNotBlank() }?.let {
+                modelExtras[MODEL6_PREDICTION_URL] = it
+                resultExtras[CAMERA_MODEL6_CONFIDENCE_KEY]?.let { conf -> modelExtras[MODEL6_CONFIDENCE_URL] = conf }
+            }
+            resultExtras[CAMERA_MODEL8_PREDICTION_KEY]?.takeIf { it.isNotBlank() }?.let {
+                modelExtras[MODEL8_PREDICTION_URL] = it
+                resultExtras[CAMERA_MODEL8_CONFIDENCE_KEY]?.let { conf -> modelExtras[MODEL8_CONFIDENCE_URL] = conf }
+            }
+            resultExtras[CAMERA_MODEL82_PREDICTION_KEY]?.takeIf { it.isNotBlank() }?.let {
+                modelExtras[MODEL82_PREDICTION_URL] = it
+                resultExtras[CAMERA_MODEL82_CONFIDENCE_KEY]?.let { conf -> modelExtras[MODEL82_CONFIDENCE_URL] = conf }
+            }
+            CameraxLauncherViewModel.memberResults(resultExtras).forEach { (url, value) ->
+                modelExtras[url] = value
+            }
+        }
+
+        return PendingPhotoOperation(
+            operationId = operationId,
+            operationType = if (prevDocId != null) PhotoOperationType.REPLACE else PhotoOperationType.ATTACH,
+            draftLogicalId = draftId,
+            questionnaireId = args.getString(ARG_HANDOFF_QUESTIONNAIRE_ID).orEmpty(),
+            practitionerUserId = args.getString(ARG_HANDOFF_PRACTITIONER_ID).orEmpty(),
+            tenantCode = args.getString(ARG_HANDOFF_TENANT_CODE),
+            siteUrl = args.getString(ARG_HANDOFF_SITE_URL),
+            linkId = linkId,
+            itemPath = args.getStringArrayList(ARG_HANDOFF_ITEM_PATH)?.toList() ?: listOf(linkId),
+            occurrenceIndex = args.getInt(ARG_HANDOFF_OCCURRENCE_INDEX, 0),
+            slotAmbiguous = args.getBoolean(ARG_HANDOFF_SLOT_AMBIGUOUS, false),
+            intendedDocumentId = intendedDocId,
+            stagedRelativeName = stagedFile.name,
+            finalRelativeName = stagedFile.name,
+            contentType = "image/jpeg",
+            previousDocumentId = prevDocId,
+            previousAttachmentUrl = args.getString(ARG_HANDOFF_PREV_URL),
+            aiPrediction = resultExtras[CAMERA_PREDICTION_KEY]?.takeIf { aiEnabled && it.isNotBlank() },
+            aiConfidence = resultExtras[CAMERA_CONFIDENCE_KEY]?.takeIf { aiEnabled && it.isNotBlank() },
+            aiModelExtras = modelExtras,
+        )
+    }
+
     private fun deleteOrphanCaptureFile(path: String?) {
         if (path.isNullOrBlank()) return
         val store = pendingCaptures
@@ -1189,6 +1268,19 @@ class CameraxLauncherFragment : DialogFragment() {
         private const val PREVIEW_MAX_DIMENSION_PX = 1440
         private const val ARG_SAVED_PHOTO_URI = "arg_saved_photo_uri"
         private const val ARG_SCREENING_ID = "arg_screening_id"
+        private const val ARG_HANDOFF_DRAFT_ID = "arg_handoff_draft_id"
+        private const val ARG_HANDOFF_QUESTIONNAIRE_ID = "arg_handoff_questionnaire_id"
+        private const val ARG_HANDOFF_PRACTITIONER_ID = "arg_handoff_practitioner_id"
+        private const val ARG_HANDOFF_TENANT_CODE = "arg_handoff_tenant_code"
+        private const val ARG_HANDOFF_SITE_URL = "arg_handoff_site_url"
+        private const val ARG_HANDOFF_OPERATION_ID = "arg_handoff_operation_id"
+        private const val ARG_HANDOFF_INTENDED_DOC_ID = "arg_handoff_intended_doc_id"
+        private const val ARG_HANDOFF_LINK_ID = "arg_handoff_link_id"
+        private const val ARG_HANDOFF_ITEM_PATH = "arg_handoff_item_path"
+        private const val ARG_HANDOFF_OCCURRENCE_INDEX = "arg_handoff_occurrence_index"
+        private const val ARG_HANDOFF_SLOT_AMBIGUOUS = "arg_handoff_slot_ambiguous"
+        private const val ARG_HANDOFF_PREV_DOC_ID = "arg_handoff_prev_doc_id"
+        private const val ARG_HANDOFF_PREV_URL = "arg_handoff_prev_url"
         private const val MODEL_VERSION = "v38"
 
         /** Today's model with its shipped rule; only used for quality metrics when AI is off. */
@@ -1196,6 +1288,8 @@ class CameraxLauncherFragment : DialogFragment() {
             ActiveAiModel(ModelCatalog.BINARY, ModelCatalog.BINARY.defaultRule, RuleSource.SHIPPED)
         const val CAMERA_RESULT_KEY = "camera_result"
         const val CAMERA_RESULT_URI_KEY = "camera_result_uri"
+        const val CAMERA_RESULT_OPERATION_ID = "camera_result_operation_id"
+        const val CAMERA_RESULT_DOCUMENT_ID = "camera_result_document_id"
         const val CAMERA_PREDICTION_KEY = "camera_prediction"
         const val CAMERA_CONFIDENCE_KEY = "camera_confidence"
 
@@ -1211,12 +1305,46 @@ class CameraxLauncherFragment : DialogFragment() {
         const val CAMERA_MODEL82_PREDICTION_KEY = "camera_model82_prediction"
         const val CAMERA_MODEL82_CONFIDENCE_KEY = "camera_model82_confidence"
 
-        fun newInstance(screeningId: String? = null): CameraxLauncherFragment {
+        fun newInstance(
+            screeningId: String? = null,
+            handoff: CameraHandoffConfig? = null,
+        ): CameraxLauncherFragment {
             return CameraxLauncherFragment().apply {
                 arguments = Bundle().apply {
                     putString(ARG_SCREENING_ID, screeningId)
+                    handoff?.let { cfg ->
+                        putString(ARG_HANDOFF_DRAFT_ID, cfg.draftLogicalId)
+                        putString(ARG_HANDOFF_QUESTIONNAIRE_ID, cfg.questionnaireId)
+                        putString(ARG_HANDOFF_PRACTITIONER_ID, cfg.practitionerUserId)
+                        putString(ARG_HANDOFF_TENANT_CODE, cfg.tenantCode)
+                        putString(ARG_HANDOFF_SITE_URL, cfg.siteUrl)
+                        putString(ARG_HANDOFF_OPERATION_ID, cfg.operationId)
+                        putString(ARG_HANDOFF_INTENDED_DOC_ID, cfg.intendedDocumentId)
+                        putString(ARG_HANDOFF_LINK_ID, cfg.linkId)
+                        putStringArrayList(ARG_HANDOFF_ITEM_PATH, ArrayList(cfg.itemPath))
+                        putInt(ARG_HANDOFF_OCCURRENCE_INDEX, cfg.occurrenceIndex)
+                        putBoolean(ARG_HANDOFF_SLOT_AMBIGUOUS, cfg.slotAmbiguous)
+                        putString(ARG_HANDOFF_PREV_DOC_ID, cfg.previousDocumentId)
+                        putString(ARG_HANDOFF_PREV_URL, cfg.previousAttachmentUrl)
+                    }
                 }
             }
         }
     }
+
+    data class CameraHandoffConfig(
+        val draftLogicalId: String,
+        val questionnaireId: String,
+        val practitionerUserId: String,
+        val tenantCode: String?,
+        val siteUrl: String?,
+        val operationId: String,
+        val intendedDocumentId: String,
+        val linkId: String,
+        val itemPath: List<String>,
+        val occurrenceIndex: Int,
+        val slotAmbiguous: Boolean,
+        val previousDocumentId: String?,
+        val previousAttachmentUrl: String?,
+    )
 }

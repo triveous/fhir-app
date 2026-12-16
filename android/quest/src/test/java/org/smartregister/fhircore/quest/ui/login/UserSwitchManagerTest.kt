@@ -37,6 +37,11 @@ import org.smartregister.fhircore.engine.util.DispatcherProvider
 import org.smartregister.fhircore.engine.util.SecureSharedPreference
 import org.smartregister.fhircore.engine.util.SharedPreferenceKey
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
+import org.smartregister.fhircore.quest.camerax.PendingCaptureStore
+import org.smartregister.fhircore.quest.camerax.PendingPhotoOperation
+import org.smartregister.fhircore.quest.camerax.PendingPhotoOperationStore
+import org.smartregister.fhircore.quest.camerax.PhotoOperationType
+import org.smartregister.fhircore.quest.ui.questionnaire.DraftStorageGate
 import org.smartregister.fhircore.quest.ui.register.patients.DocumentReferenceCaseType
 
 @RunWith(RobolectricTestRunner::class)
@@ -174,12 +179,46 @@ class UserSwitchManagerTest {
 
   @Test
   fun onLogoutRecordsWhetherTheSessionEndedFullySynced() {
+    DraftStorageGate.resetForTesting()
+    val epoch = DraftStorageGate.registerSession("draft-logout", "tok-1")
     userSwitchManager.onLogout(fullySynced = false)
     verify { secureSharedPreference.deleteSessionPin() }
     verify { secureSharedPreference.setUserSwitchAllowed(false) }
+    assertFalse(DraftStorageGate.isSessionActive("draft-logout", "tok-1", epoch))
 
     userSwitchManager.onLogout(fullySynced = true)
     verify { secureSharedPreference.setUserSwitchAllowed(true) }
+  }
+
+  @Test
+  fun clearPreviousUserDataClearsPendingPhotoOperationsStagedCapturesAndDraftSessions() = runBlocking {
+    DraftStorageGate.resetForTesting()
+    val context = ApplicationProvider.getApplicationContext<Application>()
+    val opsStore = PendingPhotoOperationStore(context.filesDir)
+    val captureStore = PendingCaptureStore(context.filesDir, opsStore)
+    val stagedFile = captureStore.create().apply { writeBytes(byteArrayOf(1, 2, 3)) }
+    assertTrue(
+      opsStore.writeAtomic(
+        PendingPhotoOperation(
+          operationId = "op-switch-1",
+          operationType = PhotoOperationType.ATTACH,
+          draftLogicalId = "draft-switch-1",
+          questionnaireId = "q-reg",
+          practitionerUserId = "previous-user",
+          linkId = "patient-screening-image-1",
+          intendedDocumentId = "doc-switch-1",
+          stagedRelativeName = stagedFile.name,
+          finalRelativeName = stagedFile.name,
+        ),
+      ),
+    )
+    val epoch = DraftStorageGate.registerSession("draft-switch-1", "tok-switch")
+
+    userSwitchManager.clearPreviousUserData("previous-user")
+
+    assertTrue(opsStore.readAll().isEmpty())
+    assertFalse(stagedFile.exists())
+    assertFalse(DraftStorageGate.isSessionActive("draft-switch-1", "tok-switch", epoch))
   }
 
   private fun store(vararg resources: Resource) {

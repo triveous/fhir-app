@@ -102,6 +102,19 @@ constructor(@ApplicationContext val context: Context, val gson: Gson) {
         }
     }
 
+    /**
+     * Writes [value] using the same Gson string-JSON encoding as [write] and returns the boolean
+     * result of [SharedPreferences.Editor.commit], catching storage exceptions as `false` so
+     * callers can keep dirty state and retry.
+     */
+    fun writeStringJsonChecked(key: String, value: String?): Boolean =
+        try {
+            prefs.edit().putString(key, gson.toJson(value)).commit()
+        } catch (exception: Exception) {
+            Timber.e(exception, "Checked write failed for key %s", key)
+            false
+        }
+
     fun remove(key: String) {
         prefs.edit().remove(key).apply()
     }

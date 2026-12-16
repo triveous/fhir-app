@@ -69,10 +69,15 @@ import org.smartregister.fhircore.engine.sync.SyncBroadcaster
 import org.smartregister.fhircore.engine.task.FhirCarePlanGenerator
 import org.smartregister.fhircore.engine.util.DispatcherProvider
 import org.smartregister.fhircore.engine.util.SecureSharedPreference
+import org.smartregister.fhircore.engine.util.SharedPreferenceKey
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
 import org.smartregister.fhircore.engine.util.UploadedDocumentReferenceLedger
 import org.smartregister.fhircore.engine.util.fhirpath.FhirPathDataExtractor
 import org.smartregister.fhircore.engine.util.helper.TransformSupportServices
+import org.smartregister.fhircore.quest.util.DRAFT_OWNER_SITE_EXTENSION_URL
+import org.smartregister.fhircore.quest.util.DRAFT_OWNER_TENANT_EXTENSION_URL
+import org.smartregister.fhircore.quest.util.DraftBundleReadResult
+import org.smartregister.fhircore.quest.util.DraftsUtils
 import org.smartregister.fhircore.quest.util.DraftsUtils.getAllDraftsJsonFromSharedPreferences
 import org.smartregister.fhircore.quest.util.DraftsUtils.parseDraftResponses
 
@@ -416,6 +421,211 @@ class QuestionnaireDraftAndSubmissionSafetyTest {
           .value
           .primitiveValue()
       assertEquals("Kavita", givenName)
+    }
+
+  @Test
+  fun `baseline autosave protects pre-name edits and deletes draft when cleared back to baseline`() =
+    runTest(testDispatcher) {
+      viewModel.configureDraftAutosaveSession(
+        draftLogicalId = "draft-baseline-1",
+        questionnaireId = "q-reg",
+        openedFromExistingDraft = false,
+        isEligible = true,
+      )
+      val baseline =
+        QuestionnaireResponse().apply {
+          id = "draft-baseline-1"
+          addItem(
+            QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+              linkId = "patient-address-state"
+              addAnswer(
+                QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+                  value = StringType("Karnataka")
+                },
+              )
+            },
+          )
+        }
+      viewModel.captureInitialDraftBaseline(baseline)
+
+      // Untouched baseline is not saved.
+      val untouchedResult = viewModel.flushAutosave(baseline)
+      assertEquals(DraftPersistOutcome.INELIGIBLE, untouchedResult.outcome)
+      assertTrue(getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper).isEmpty())
+
+      // Pre-name edit (e.g., village or photo without given name yet) IS protected under same ID.
+      val preNameEdit =
+        baseline.copy().apply {
+          addItem(
+            QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+              linkId = "patient-address-village"
+              addAnswer(
+                QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+                  value = StringType("Hesaraghatta")
+                },
+              )
+            },
+          )
+        }
+      val savedPreName = viewModel.flushAutosave(preNameEdit)
+      assertEquals(DraftPersistOutcome.SAVED, savedPreName.outcome)
+      assertEquals(1, parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))?.entry?.size)
+
+      // Clearing back to baseline removes the empty draft so old pre-name edits never reappear.
+      val clearedResult = viewModel.flushAutosave(baseline)
+      assertEquals(DraftPersistOutcome.SAVED, clearedResult.outcome)
+      assertTrue(clearedResult.draftDeletedAsEmpty)
+      assertTrue(
+        parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))
+          ?.entry
+          .isNullOrEmpty(),
+      )
+    }
+
+  @Test
+  fun `reopened draft persists clearing of previously saved given name when other answers remain`() =
+    runTest(testDispatcher) {
+      val initial =
+        registrationResponse(id = "draft-clear-name", givenName = "Meera").apply {
+          addItem(
+            QuestionnaireResponse.QuestionnaireResponseItemComponent().apply {
+              linkId = "patient-address-village"
+              addAnswer(
+                QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+                  value = StringType("Nandi")
+                },
+              )
+            },
+          )
+        }
+      viewModel.saveDraftQuestionnaire(initial)
+      advanceUntilIdle()
+
+      viewModel.configureDraftAutosaveSession(
+        draftLogicalId = "draft-clear-name",
+        questionnaireId = "q-reg",
+        openedFromExistingDraft = true,
+        isEligible = true,
+      )
+      viewModel.captureInitialDraftBaseline(initial)
+
+      val nameCleared =
+        initial.copy().apply {
+          item.first { it.linkId == PATIENT_GIVEN_NAME_LINK_ID }.answer.clear()
+        }
+      val result = viewModel.flushAutosave(nameCleared)
+      assertEquals(DraftPersistOutcome.SAVED, result.outcome)
+
+      val stored =
+        DraftsUtils.findDraftByLogicalId(sharedPreferencesHelper, parser, "draft-clear-name")!!
+      assertTrue(stored.item.first { it.linkId == PATIENT_GIVEN_NAME_LINK_ID }.answer.isEmpty())
+    }
+
+  @Test
+  fun `different-author engine draft refuses overwrite and never falls through to preferences`() =
+    runTest(testDispatcher) {
+      coEvery { fhirEngine.get(ResourceType.QuestionnaireResponse, "other-author-1") } returns
+        QuestionnaireResponse().apply {
+          id = "other-author-1"
+          status = QuestionnaireResponse.QuestionnaireResponseStatus.INPROGRESS
+          author = org.hl7.fhir.r4.model.Reference("Practitioner/practitioner-2")
+        }
+
+      var saved = true
+      viewModel.saveDraftQuestionnaire(
+        registrationResponse(id = "other-author-1", givenName = "Intruder"),
+      ) {
+        saved = it
+      }
+      advanceUntilIdle()
+
+      assertFalse(saved)
+      assertTrue(getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper).isEmpty())
+      coVerify(exactly = 0) { defaultRepository.addOrUpdate(any(), any()) }
+    }
+
+  @Test
+  fun `corrupt drafts bundle is preserved untouched and save reports failure`() =
+    runTest(testDispatcher) {
+      sharedPreferencesHelper.write(SharedPreferenceKey.DRAFTS.name, "{corrupt-not-fhir-json")
+
+      var saved = true
+      viewModel.saveDraftQuestionnaire(
+        registrationResponse(id = "draft-corrupt", givenName = "Asha"),
+      ) {
+        saved = it
+      }
+      advanceUntilIdle()
+
+      assertFalse(saved)
+      assertTrue(
+        DraftsUtils.readDraftBundleChecked(sharedPreferencesHelper, parser) is DraftBundleReadResult.Corrupt,
+      )
+      assertEquals(
+        "{corrupt-not-fhir-json",
+        sharedPreferencesHelper.read(SharedPreferenceKey.DRAFTS.name, null),
+      )
+    }
+
+  @Test
+  fun `handleQuestionnaireSubmission strips internal draft owner extensions and blocks late save`() =
+    runTest(testDispatcher) {
+      val draft =
+        registrationResponse(id = "draft-strip-1", givenName = "Asha").apply {
+          addExtension(DRAFT_OWNER_TENANT_EXTENSION_URL, StringType("tenant-a"))
+          addExtension(DRAFT_OWNER_SITE_EXTENSION_URL, StringType("https://site.a"))
+        }
+      viewModel.configureDraftAutosaveSession(
+        draftLogicalId = "draft-strip-1",
+        questionnaireId = "q-reg",
+        openedFromExistingDraft = false,
+        isEligible = true,
+      )
+      viewModel.flushAutosave(draft)
+
+      val questionnaire = registrationQuestionnaire()
+      val config = QuestionnaireConfig(id = "q-reg", saveDraft = true, saveQuestionnaireResponse = true)
+      val extractedPatient =
+        Patient().apply {
+          id = "patient-strip-1"
+          addName(HumanName().addGiven("Asha"))
+          gender = Enumerations.AdministrativeGender.FEMALE
+        }
+
+      mockkObject(ResourceMapper)
+      coEvery {
+        ResourceMapper.extract(
+          questionnaire = questionnaire,
+          questionnaireResponse = draft,
+          structureMapExtractionContext = any(),
+        )
+      } returns Bundle().apply { addEntry(Bundle.BundleEntryComponent().apply { resource = extractedPatient }) }
+
+      assertTrue(viewModel.tryStartSubmission())
+      viewModel.prepareCoordinatorForSubmission()
+      var succeeded = false
+      viewModel.handleQuestionnaireSubmission(
+        questionnaire = questionnaire,
+        currentQuestionnaireResponse = draft,
+        questionnaireConfig = config,
+        actionParameters = emptyList(),
+        context = context,
+        draftResourceId = "draft-strip-1",
+      ) { _, _ ->
+        succeeded = true
+      }
+      advanceUntilIdle()
+
+      assertTrue(succeeded)
+      assertTrue(draft.extension.none { it.url == DRAFT_OWNER_TENANT_EXTENSION_URL || it.url == DRAFT_OWNER_SITE_EXTENSION_URL })
+      // A late autosave tick after submission must never recreate the draft.
+      viewModel.autosaveDraftForBackground(registrationResponse(id = "draft-strip-1", givenName = "Asha"))
+      advanceUntilIdle()
+      assertTrue(
+        parseDraftResponses(parser, getAllDraftsJsonFromSharedPreferences(sharedPreferencesHelper))
+          ?.entry
+          .isNullOrEmpty(),
+      )
     }
 
   private fun registrationQuestionnaire() =

@@ -5,6 +5,8 @@ import java.io.IOException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -34,6 +36,47 @@ class PendingCaptureStoreTest {
         assertEquals(files.root, accepted.parentFile)
         assertEquals(photo.name, accepted.name)
         assertArrayEquals(byteArrayOf(1, 2, 3), accepted.readBytes())
+    }
+
+    @Test
+    fun prepareProtectsJournaledStagedFilesAndAcceptIdempotentHandlesBothStates() {
+        val opsStore = PendingPhotoOperationStore(files.root)
+        val store = PendingCaptureStore(files.root, opsStore)
+        val journaled = store.create().apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        val orphan = store.create().apply { writeBytes(byteArrayOf(7, 8, 9)) }
+
+        assertTrue(
+            opsStore.writeAtomic(
+                PendingPhotoOperation(
+                    operationId = "op-protect-1",
+                    operationType = PhotoOperationType.ATTACH,
+                    draftLogicalId = "draft-1",
+                    questionnaireId = "q-reg",
+                    practitionerUserId = "prac-1",
+                    linkId = "patient-screening-image-1",
+                    intendedDocumentId = "doc-1",
+                    stagedRelativeName = journaled.name,
+                    finalRelativeName = journaled.name,
+                ),
+            ),
+        )
+
+        PendingCaptureStore(files.root, opsStore).prepare()
+
+        assertTrue(journaled.exists())
+        assertFalse(orphan.exists())
+
+        // First acceptIdempotent moves staged -> files; second returns existing files copy.
+        val firstResolved = store.acceptIdempotent(journaled.name)
+        assertNotNull(firstResolved)
+        assertEquals(files.root, firstResolved!!.parentFile)
+        assertFalse(journaled.exists())
+        assertArrayEquals(byteArrayOf(4, 5, 6), firstResolved.readBytes())
+
+        val secondResolved = store.acceptIdempotent(journaled.name)
+        assertEquals(firstResolved, secondResolved)
+        assertNull(store.acceptIdempotent("../escape.jpeg"))
+        assertNull(store.acceptIdempotent("IMG_nonexistent.jpeg"))
     }
 
     @Test

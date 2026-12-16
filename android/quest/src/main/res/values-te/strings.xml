@@ -150,6 +150,8 @@
     <string name="done">చేయబడింది</string>
     <string name="no_unsync_patients">ఏమి సింక్ చేయబడలేదు</string>
     <string name="no_draft_patients">మీకు సేవ్ చేయబడిన డ్రాఫ్ట్‌లు లేవు</string>
+    <string name="loading_drafts">డ్రాఫ్ట్‌లు లోడ్ అవుతున్నాయి …</string>
+    <string name="drafts_load_failed">మీ డ్రాఫ్ట్‌లను లోడ్ చేయడం సాధ్యం కాలేదు.</string>
     <string name="no_patients_added">ఇప్పటివరకు ఎలాంటి కేసులు సమర్పించబడలేదు</string>
     <string name="delete_draft_desc">మీరు ఈ రికార్డును తొలగించాలనుకుంటున్నారా?</string>
     <string name="delete_draft_title">రికార్డును తొలగించండి</string>

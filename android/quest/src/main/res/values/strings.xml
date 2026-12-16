@@ -165,6 +165,8 @@
     <string name="camera_hold_straight">Hold phone straight</string>
     <string name="no_unsync_patients">There are no unsynced cases.</string>
     <string name="no_draft_patients">you don\'t have any saved drafts</string>
+    <string name="loading_drafts">Loading drafts …</string>
+    <string name="drafts_load_failed">Couldn’t load your drafts.</string>
     <string name="no_patients_added">No cases submitted yet</string>
     <string name="delete_draft_desc">Are you sure you want to delete the record?</string>
     <string name="delete_draft_title">Delete record</string>
@@ -390,4 +392,17 @@
     <string name="dialog_close">Close</string>
     <string name="camera_hold_still">Hold still · Taking photo…</string>
     <string name="camera_photo_taken">Photo taken · Preparing preview…</string>
+    <string name="draft_status_saving">Saving…</string>
+    <string name="draft_status_saved">Saved on this device</string>
+    <string name="draft_status_failed_retry">Couldn’t save · Retry</string>
+    <string name="unfinished_screening">Unfinished screening</string>
+    <string name="draft_save_failed_title">Couldn’t save draft</string>
+    <string name="draft_save_failed_message">Your changes couldn’t be saved on this device. Retry saving, or exit without saving your latest edits.</string>
+    <string name="draft_save_retry">Retry</string>
+    <string name="draft_exit_without_saving">Exit without saving</string>
+    <string name="draft_already_submitted">This case has already been submitted.</string>
+    <string name="photo_save_in_progress_wait">Please wait until the photo finishes saving.</string>
+    <string name="photo_recovery_issue_title">Photo recovery needed</string>
+    <string name="photo_recovery_issue_message">A recent photo change couldn’t be automatically restored. Please check your photos before submitting.</string>
+    <string name="submission_interrupted_recovery_message">Previous submission was interrupted before completing. Please review your draft before submitting.</string>
 </resources>

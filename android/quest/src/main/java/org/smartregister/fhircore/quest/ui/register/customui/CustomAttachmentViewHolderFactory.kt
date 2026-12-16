@@ -32,6 +32,7 @@ import com.bumptech.glide.Glide
 import com.bumptech.glide.load.DecodeFormat
 import com.google.android.fhir.FhirEngine
 import com.google.android.fhir.FhirEngineProvider
+import com.google.android.fhir.db.ResourceNotFoundException
 import com.google.android.fhir.datacapture.extensions.MimeType
 import com.google.android.fhir.datacapture.extensions.hasMimeType
 import com.google.android.fhir.datacapture.extensions.hasMimeTypeOnly
@@ -72,9 +73,13 @@ import org.smartregister.fhircore.engine.util.FeatureFlagUtilEntryPoint
 import org.smartregister.fhircore.engine.util.extension.logicalId
 import org.smartregister.fhircore.quest.BuildConfig
 import org.smartregister.fhircore.quest.R
+import org.smartregister.fhircore.quest.camerax.AttachmentSlotTarget
 import org.smartregister.fhircore.quest.camerax.CameraxLauncherFragment
 import org.smartregister.fhircore.quest.camerax.CameraxLauncherViewModel
+import org.smartregister.fhircore.quest.camerax.PendingPhotoOperation
+import org.smartregister.fhircore.quest.camerax.PhotoOperationType
 import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireActivity
+import org.smartregister.fhircore.quest.ui.questionnaire.QuestionnaireAttachmentHost
 import org.smartregister.fhircore.quest.ui.register.patients.DocumentReferenceCaseType
 import org.smartregister.fhircore.quest.util.CONFIDENCE_PERCENTAGE_URL
 import org.smartregister.fhircore.quest.util.SUSPICIOUS_NON_SUSPICIOUS_URL
@@ -359,20 +364,100 @@ internal object CustomAttachmentViewHolderFactory :
                 return Uri.EMPTY
             }
 
+            private suspend fun ensureDraftDocumentReferencePersisted(doc: DocumentReference): Boolean {
+                val existing =
+                    try {
+                        fhirEngine.get(ResourceType.DocumentReference, doc.logicalId) as? DocumentReference
+                    } catch (_: ResourceNotFoundException) {
+                        null
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (e: Exception) {
+                        Timber.e(e, "Failed checking existing DocumentReference ${doc.logicalId}")
+                        return false
+                    }
+                if (existing != null) {
+                    return existing.description == DocumentReferenceCaseType.DRAFT.name
+                }
+                return try {
+                    fhirEngine.create(doc)
+                    true
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (e: Exception) {
+                    Timber.e(e, "Failed to persist DocumentReference ${doc.logicalId}; not attaching to the response")
+                    false
+                }
+            }
+
             private fun onTakePhotoClicked(
                 view: View,
                 questionnaireItem: Questionnaire.QuestionnaireItemComponent
+            ) {
+                val boundViewItem = questionnaireViewItem
+                val previousAttachmentUrl = boundViewItem.answers.firstOrNull()?.valueAttachment?.url
+                val attachmentHost = (context as? QuestionnaireAttachmentHost)?.takeIf { it.isDraftAutosaveActive() }
 
+                if (attachmentHost == null) {
+                    launchTakePhotoFlow(
+                        view = view,
+                        questionnaireItem = questionnaireItem,
+                        pinnedBoundViewItem = boundViewItem,
+                        pinnedPreviousUrl = previousAttachmentUrl,
+                        attachmentHost = null,
+                        pinnedSlot = null,
+                        pinnedOperationId = null,
+                        pinnedIntendedDocId = null,
+                    )
+                    return
+                }
+
+                context.lifecycleScope.launch {
+                    attachmentHost.flushDraftBeforeAttachmentAction()
+                    val slot = attachmentHost.resolveAttachmentSlot(
+                        linkId = questionnaireItem.linkId,
+                        previousAttachmentUrl = previousAttachmentUrl,
+                        responseItemId = null,
+                    )
+                    val operationId = UUID.randomUUID().toString()
+                    val intendedDocumentId = UUID.randomUUID().toString()
+                    launchTakePhotoFlow(
+                        view = view,
+                        questionnaireItem = questionnaireItem,
+                        pinnedBoundViewItem = boundViewItem,
+                        pinnedPreviousUrl = previousAttachmentUrl,
+                        attachmentHost = attachmentHost,
+                        pinnedSlot = slot,
+                        pinnedOperationId = operationId,
+                        pinnedIntendedDocId = intendedDocumentId,
+                    )
+                }
+            }
+
+            private fun launchTakePhotoFlow(
+                view: View,
+                questionnaireItem: Questionnaire.QuestionnaireItemComponent,
+                pinnedBoundViewItem: QuestionnaireViewItem,
+                pinnedPreviousUrl: String?,
+                attachmentHost: QuestionnaireAttachmentHost?,
+                pinnedSlot: AttachmentSlotTarget?,
+                pinnedOperationId: String?,
+                pinnedIntendedDocId: String?,
             ) {
                 context.supportFragmentManager.setFragmentResultListener(
                     CameraxLauncherFragment.CAMERA_RESULT_KEY,
                     context,
-
-                    ) { _, result ->
+                ) { _, result ->
                     val isSaved = result.getBoolean(CameraxLauncherFragment.CAMERA_RESULT_KEY)
                     if (!isSaved) return@setFragmentResultListener
                     val fileAbsolutePath =
                         result.getString(CameraxLauncherFragment.CAMERA_RESULT_URI_KEY)
+                    val resultOperationId =
+                        result.getString(CameraxLauncherFragment.CAMERA_RESULT_OPERATION_ID) ?: pinnedOperationId
+                    val resultDocumentId =
+                        result.getString(CameraxLauncherFragment.CAMERA_RESULT_DOCUMENT_ID)
+                            ?: pinnedIntendedDocId
+                            ?: UUID.randomUUID().toString()
                     val predictionResult =
                         result.getString(CameraxLauncherFragment.CAMERA_PREDICTION_KEY)
                     val confidence = result.getString(CameraxLauncherFragment.CAMERA_CONFIDENCE_KEY)
@@ -427,7 +512,8 @@ internal object CustomAttachmentViewHolderFactory :
                             // permanent link in attachment url
                             val doc = createDocumentReference(
                                 attachmentUri,
-                                attachmentMimeTypeWithSubType
+                                attachmentMimeTypeWithSubType,
+                                documentId = resultDocumentId,
                             ).apply {
                                 // Add AI Model results to DocumentReference
                                 if (hasAiInferenceResult) {
@@ -485,10 +571,7 @@ internal object CustomAttachmentViewHolderFactory :
                                         // IMPORTANT: the DocumentReference id (carried in the URL)
                                         // is deliberately NOT baked in here. It is attached below,
                                         // only AFTER create(doc) durably persists the resource (see
-                                        // the coroutine). Writing the URL before the resource exists
-                                        // is the root cause of "QR references a DocumentReference
-                                        // that 404s": the id can outlive a resource that was never
-                                        // persisted or synced.
+                                        // the coroutine).
                                         value =
                                             Attachment().apply {
                                                 contentType = attachmentMimeTypeWithSubType
@@ -516,51 +599,61 @@ internal object CustomAttachmentViewHolderFactory :
                                 }
                             }
 
-                            // `questionnaireViewItem` is an `override lateinit var` that bind()
-                            // reassigns as RecyclerView recycles this delegate across all image
-                            // slots. Pin it to a local now: the coroutine below suspends twice, and
-                            // reading the field again afterwards can yield a *different* slot — we
-                            // would then purge one slot's DocumentReference and delete its JPEG
-                            // while writing the answer to another, destroying an image and leaving
-                            // the first slot pointing at a resource that no longer exists.
-                            val boundViewItem = questionnaireViewItem
-
-                            // The slot may already hold a previous capture (retake / re-shoot).
-                            // Capture its URL now so the orphaned DRAFT DocumentReference + its JPEG
-                            // can be purged once the new answer is in place.
-                            val previousAttachmentUrl =
-                                boundViewItem.answers.firstOrNull()?.valueAttachment?.url
+                            val boundViewItem = pinnedBoundViewItem
+                            val previousAttachmentUrl = pinnedPreviousUrl
 
                             context.lifecycleScope.launch {
-                                // Persist the DocumentReference FIRST. Only once it is durably in the
-                                // engine do we bake its id into the QR answer. If create fails we
-                                // surface an error and leave the QR untouched, so the response can
-                                // never point at a resource that does not exist.
+                                resultOperationId?.let { attachmentHost?.onAttachmentHandoffStarted(it) }
                                 try {
-                                    fhirEngine.create(doc)
-                                } catch (e: Exception) {
-                                    Timber.e(e, "Failed to persist DocumentReference ${doc.logicalId}; not attaching to the response")
-                                    displaySnackbar(view, R.string.upload_failed)
-                                    return@launch
+                                    // 1. Persist the DRAFT DocumentReference FIRST.
+                                    if (!ensureDraftDocumentReferencePersisted(doc)) {
+                                        displaySnackbar(view, R.string.upload_failed)
+                                        return@launch
+                                    }
+                                    val persistedAttachment = answer.value as? Attachment
+                                    persistedAttachment?.url = doc.getUrl(sharedPreferencesHelper)
+
+                                    // 2. Write the answer into the pinned slot.
+                                    boundViewItem.setAnswer(answer)
+                                    if (questionnaireViewItem === boundViewItem) {
+                                        divider.visibility = View.VISIBLE
+                                        displayPreview(
+                                            attachmentType = attachmentMimeType,
+                                            attachmentTitle = if (hasAiInferenceResult) "RESULT : ${aiResultLabel(predictionResult)}" else capturedFile.name,
+                                            attachmentUri = attachmentUri,
+                                        )
+                                    }
+
+                                    // 3. In draft mode, commit and verify the snapshot BEFORE purging
+                                    //    any superseded DRAFT DocumentReference + JPEG.
+                                    if (attachmentHost != null && pinnedSlot != null) {
+                                        val checkpoint = attachmentHost.checkpointAttachmentAdded(
+                                            slot = pinnedSlot,
+                                            expectedDocumentId = doc.logicalId,
+                                            operationId = resultOperationId,
+                                            previousAttachmentUrl = previousAttachmentUrl,
+                                        )
+                                        if (!checkpoint.committed) {
+                                            displaySnackbar(view, R.string.upload_failed)
+                                            return@launch
+                                        }
+                                        val prevId = extractDocumentReferenceId(previousAttachmentUrl)
+                                        if (prevId != null && prevId != doc.logicalId &&
+                                            !attachmentHost.isDocumentStillReferenced(prevId)
+                                        ) {
+                                            purgeDraftDocumentReference(previousAttachmentUrl)
+                                        }
+                                    } else {
+                                        // Non-draft form behavior preserved separately.
+                                        purgeDraftDocumentReference(previousAttachmentUrl)
+                                    }
+
+                                    if (questionnaireViewItem === boundViewItem) {
+                                        displaySnackbarOnUpload(view, attachmentMimeType)
+                                    }
+                                } finally {
+                                    resultOperationId?.let { attachmentHost?.onAttachmentHandoffSettled(it) }
                                 }
-                                val persistedAttachment = answer.value as? Attachment
-                                persistedAttachment?.url = doc.getUrl(sharedPreferencesHelper)
-
-                                // Replace flow: the new capture supersedes the previous one; purge
-                                // the now-orphaned DRAFT DocumentReference + file it left behind.
-                                // Same slot as `previousAttachmentUrl` came from — see boundViewItem.
-                                purgeDraftDocumentReference(previousAttachmentUrl)
-
-                                boundViewItem.setAnswer(answer)
-                                if (questionnaireViewItem !== boundViewItem) return@launch
-                                divider.visibility = View.VISIBLE
-                                displayPreview(
-                                    attachmentType = attachmentMimeType,
-                                    attachmentTitle = if (hasAiInferenceResult) "RESULT : ${aiResultLabel(predictionResult)}" else capturedFile.name,
-                                    attachmentUri = attachmentUri,
-                                )
-
-                                displaySnackbarOnUpload(view, attachmentMimeType)
                             }
 
                         } catch (e: Exception) {
@@ -573,17 +666,91 @@ internal object CustomAttachmentViewHolderFactory :
                     }
                 }
 
-                CameraxLauncherFragment.newInstance((context as? QuestionnaireActivity)?.activeScreeningId())
-                    .show(
-                        context.supportFragmentManager,
-                        CustomAttachmentViewHolderFactory::class.java.simpleName
-                    )
-            }
+                val handoffConfig =
+                    if (attachmentHost != null && pinnedSlot != null &&
+                        pinnedOperationId != null && pinnedIntendedDocId != null
+                    ) {
+                        attachmentHost.currentDraftLogicalId()?.let { draftId ->
+                            CameraxLauncherFragment.CameraHandoffConfig(
+                                draftLogicalId = draftId,
+                                questionnaireId = attachmentHost.currentQuestionnaireId(),
+                                practitionerUserId = attachmentHost.currentPractitionerUserId(),
+                                tenantCode = attachmentHost.currentTenantCode(),
+                                siteUrl = attachmentHost.currentSiteUrl(),
+                                operationId = pinnedOperationId,
+                                intendedDocumentId = pinnedIntendedDocId,
+                                linkId = pinnedSlot.linkId,
+                                itemPath = pinnedSlot.itemPath,
+                                occurrenceIndex = pinnedSlot.occurrenceIndex,
+                                slotAmbiguous = pinnedSlot.isAmbiguous,
+                                previousDocumentId = extractDocumentReferenceId(pinnedPreviousUrl),
+                                previousAttachmentUrl = pinnedPreviousUrl,
+                            )
+                        }
+                    } else {
+                        null
+                    }
 
+                CameraxLauncherFragment.newInstance(
+                    screeningId = attachmentHost?.activeScreeningId() ?: (context as? QuestionnaireActivity)?.activeScreeningId(),
+                    handoff = handoffConfig,
+                ).show(
+                    context.supportFragmentManager,
+                    CustomAttachmentViewHolderFactory::class.java.simpleName,
+                )
+            }
 
             private fun onUploadClicked(
                 view: View,
                 questionnaireItem: Questionnaire.QuestionnaireItemComponent
+            ) {
+                val boundViewItem = questionnaireViewItem
+                val previousAttachmentUrl = boundViewItem.answers.firstOrNull()?.valueAttachment?.url
+                val attachmentHost = (context as? QuestionnaireAttachmentHost)?.takeIf { it.isDraftAutosaveActive() }
+
+                if (attachmentHost == null) {
+                    launchUploadDocumentFlow(
+                        view = view,
+                        questionnaireItem = questionnaireItem,
+                        pinnedBoundViewItem = boundViewItem,
+                        pinnedPreviousUrl = previousAttachmentUrl,
+                        attachmentHost = null,
+                        pinnedSlot = null,
+                        pinnedOperationId = null,
+                        pinnedIntendedDocId = null,
+                    )
+                    return
+                }
+
+                context.lifecycleScope.launch {
+                    attachmentHost.flushDraftBeforeAttachmentAction()
+                    val slot = attachmentHost.resolveAttachmentSlot(
+                        linkId = questionnaireItem.linkId,
+                        previousAttachmentUrl = previousAttachmentUrl,
+                        responseItemId = null,
+                    )
+                    launchUploadDocumentFlow(
+                        view = view,
+                        questionnaireItem = questionnaireItem,
+                        pinnedBoundViewItem = boundViewItem,
+                        pinnedPreviousUrl = previousAttachmentUrl,
+                        attachmentHost = attachmentHost,
+                        pinnedSlot = slot,
+                        pinnedOperationId = UUID.randomUUID().toString(),
+                        pinnedIntendedDocId = UUID.randomUUID().toString(),
+                    )
+                }
+            }
+
+            private fun launchUploadDocumentFlow(
+                view: View,
+                questionnaireItem: Questionnaire.QuestionnaireItemComponent,
+                pinnedBoundViewItem: QuestionnaireViewItem,
+                pinnedPreviousUrl: String?,
+                attachmentHost: QuestionnaireAttachmentHost?,
+                pinnedSlot: AttachmentSlotTarget?,
+                pinnedOperationId: String?,
+                pinnedIntendedDocId: String?,
             ) {
                 context.supportFragmentManager.setFragmentResultListener(
                     OpenDocumentLauncherFragment.OPEN_DOCUMENT_RESULT_KEY,
@@ -593,70 +760,96 @@ internal object CustomAttachmentViewHolderFactory :
                         (result.get(OpenDocumentLauncherFragment.OPEN_DOCUMENT_RESULT_KEY)
                             ?: return@setFragmentResultListener)
                                 as Uri
-                    val boundViewItem = questionnaireViewItem
-                    val previousAttachmentUrl = boundViewItem.answers.firstOrNull()?.valueAttachment?.url
+                    val boundViewItem = pinnedBoundViewItem
+                    val previousAttachmentUrl = pinnedPreviousUrl
                     val maxBytes = questionnaireItem.maxSizeInBytes ?: DEFAULT_SIZE
                     context.lifecycleScope.launch {
-                        // File pickers can return large or remote streams. Use bounded space even
-                        // when the provider does not know the file size in advance.
-                        val metadata = try {
-                            withContext(Dispatchers.IO) {
-                                val tooLarge = context.contentResolver.openInputStream(attachmentUri)
-                                    ?.use { it.exceedsLimit(maxBytes) }
-                                    ?: throw IOException("Attachment provider returned no stream")
-                                if (tooLarge) null
-                                else context.getMimeTypeFromUri(attachmentUri) to getFileName(attachmentUri)
-                            }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (e: Exception) {
-                            Timber.w(e, "Unable to read attachment")
-                            displaySnackbar(view, R.string.upload_failed)
-                            return@launch
-                        }
-                        if (metadata == null) {
-                            displayError(
-                                R.string.max_size_file_above_limit_validation_error_msg,
-                                questionnaireItem.maxSizeInMiBs,
-                            )
-                            displaySnackbar(view, R.string.upload_failed)
-                            return@launch
-                        }
-                        val (contentType, attachmentTitle) = metadata
-                        val attachmentMimeType = getMimeType(contentType)
-                        if (!questionnaireItem.hasMimeType(attachmentMimeType)) {
-                            displayError(R.string.mime_type_wrong_media_format_validation_error_msg)
-                            displaySnackbar(view, R.string.upload_failed)
-                            return@launch
-                        }
-                        val doc = createDocumentReference(attachmentUri, contentType)
-                        val answer = QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
-                            value = Attachment().apply {
-                                this.contentType = contentType
-                                title = attachmentTitle
-                                creation = Date()
-                                language = ""
-                            }
-                        }
+                        pinnedOperationId?.let { attachmentHost?.onAttachmentHandoffStarted(it) }
                         try {
-                            fhirEngine.create(doc)
-                        } catch (e: Exception) {
-                            Timber.e(e, "Failed to persist DocumentReference ${doc.logicalId}; not attaching to the response")
-                            displaySnackbar(view, R.string.upload_failed)
-                            return@launch
+                            // File pickers can return large or remote streams. Use bounded space even
+                            // when the provider does not know the file size in advance.
+                            val metadata = try {
+                                withContext(Dispatchers.IO) {
+                                    val tooLarge = context.contentResolver.openInputStream(attachmentUri)
+                                        ?.use { it.exceedsLimit(maxBytes) }
+                                        ?: throw IOException("Attachment provider returned no stream")
+                                    if (tooLarge) null
+                                    else context.getMimeTypeFromUri(attachmentUri) to getFileName(attachmentUri)
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (e: Exception) {
+                                Timber.w(e, "Unable to read attachment")
+                                displaySnackbar(view, R.string.upload_failed)
+                                return@launch
+                            }
+                            if (metadata == null) {
+                                displayError(
+                                    R.string.max_size_file_above_limit_validation_error_msg,
+                                    questionnaireItem.maxSizeInMiBs,
+                                )
+                                displaySnackbar(view, R.string.upload_failed)
+                                return@launch
+                            }
+                            val (contentType, attachmentTitle) = metadata
+                            val attachmentMimeType = getMimeType(contentType)
+                            if (!questionnaireItem.hasMimeType(attachmentMimeType)) {
+                                displayError(R.string.mime_type_wrong_media_format_validation_error_msg)
+                                displaySnackbar(view, R.string.upload_failed)
+                                return@launch
+                            }
+                            val docId = pinnedIntendedDocId ?: UUID.randomUUID().toString()
+                            val doc = createDocumentReference(attachmentUri, contentType, documentId = docId)
+                            val answer = QuestionnaireResponse.QuestionnaireResponseItemAnswerComponent().apply {
+                                value = Attachment().apply {
+                                    this.contentType = contentType
+                                    title = attachmentTitle
+                                    creation = Date()
+                                    language = ""
+                                }
+                            }
+                            if (!ensureDraftDocumentReferencePersisted(doc)) {
+                                displaySnackbar(view, R.string.upload_failed)
+                                return@launch
+                            }
+                            val persistedAttachment = answer.value as? Attachment
+                            persistedAttachment?.url = doc.getUrl(sharedPreferencesHelper)
+                            boundViewItem.setAnswer(answer)
+                            if (questionnaireViewItem === boundViewItem) {
+                                divider.visibility = View.VISIBLE
+                                displayPreview(
+                                    attachmentType = attachmentMimeType,
+                                    attachmentTitle = attachmentTitle,
+                                    attachmentUri = attachmentUri,
+                                )
+                            }
+
+                            if (attachmentHost != null && pinnedSlot != null) {
+                                val checkpoint = attachmentHost.checkpointAttachmentAdded(
+                                    slot = pinnedSlot,
+                                    expectedDocumentId = doc.logicalId,
+                                    operationId = pinnedOperationId,
+                                    previousAttachmentUrl = previousAttachmentUrl,
+                                )
+                                if (!checkpoint.committed) {
+                                    displaySnackbar(view, R.string.upload_failed)
+                                    return@launch
+                                }
+                                val prevId = extractDocumentReferenceId(previousAttachmentUrl)
+                                if (prevId != null && prevId != doc.logicalId &&
+                                    !attachmentHost.isDocumentStillReferenced(prevId)
+                                ) {
+                                    purgeDraftDocumentReference(previousAttachmentUrl)
+                                }
+                            } else {
+                                purgeDraftDocumentReference(previousAttachmentUrl)
+                            }
+                            if (questionnaireViewItem === boundViewItem) {
+                                displaySnackbarOnUpload(view, attachmentMimeType)
+                            }
+                        } finally {
+                            pinnedOperationId?.let { attachmentHost?.onAttachmentHandoffSettled(it) }
                         }
-                        val persistedAttachment = answer.value as? Attachment
-                        persistedAttachment?.url = doc.getUrl(sharedPreferencesHelper)
-                        purgeDraftDocumentReference(previousAttachmentUrl)
-                        boundViewItem.setAnswer(answer)
-                        if (questionnaireViewItem !== boundViewItem) return@launch
-                        divider.visibility = View.VISIBLE
-                        displayPreview(
-                            attachmentType = attachmentMimeType,
-                            attachmentTitle = attachmentTitle,
-                            attachmentUri = attachmentUri,
-                        )
-                        displaySnackbarOnUpload(view, attachmentMimeType)
                     }
                 }
                 OpenDocumentLauncherFragment()
@@ -859,32 +1052,89 @@ internal object CustomAttachmentViewHolderFactory :
                 // the answer on a slot other than the one whose file we just deleted would leave a
                 // live answer pointing at a deleted image.
                 val boundViewItem = questionnaireViewItem
+                val attachmentHost = (context as? QuestionnaireAttachmentHost)?.takeIf { it.isDraftAutosaveActive() }
                 context.lifecycleScope.launch {
                     val deletedAttachment =
                         boundViewItem.answers.firstOrNull()?.valueAttachment ?: return@launch
                     val attachmentType = getMimeType(deletedAttachment.contentType)
-                    // Clear the answer FIRST, then purge. If the purge throws, the worst case is an
-                    // orphaned DRAFT row and its JPEG (a storage leak); the reverse order risks a
-                    // deleted image still referenced by a live answer.
-                    boundViewItem.clearAnswer()
-                    purgeDraftDocumentReference(deletedAttachment.url)
+                    val deletedDocId = extractDocumentReferenceId(deletedAttachment.url)
 
-                    val questionnaireItem = boundViewItem.questionnaireItem
-                    questionnaireItem.removeExtension(SUSPICIOUS_NON_SUSPICIOUS_URL)
-                    questionnaireItem.removeExtension(CONFIDENCE_PERCENTAGE_URL)
-                    // Every model's per-member results, whichever model wrote them.
-                    ModelCatalog.ALL_MEMBER_RESULT_URLS.forEach { questionnaireItem.removeExtension(it) }
+                    if (attachmentHost == null) {
+                        // Non-draft form behavior preserved separately.
+                        boundViewItem.clearAnswer()
+                        purgeDraftDocumentReference(deletedAttachment.url)
 
-                    divider.visibility = View.GONE
+                        val questionnaireItem = boundViewItem.questionnaireItem
+                        questionnaireItem.removeExtension(SUSPICIOUS_NON_SUSPICIOUS_URL)
+                        questionnaireItem.removeExtension(CONFIDENCE_PERCENTAGE_URL)
+                        ModelCatalog.ALL_MEMBER_RESULT_URLS.forEach { questionnaireItem.removeExtension(it) }
 
-                    clearPhotoPreview()
+                        divider.visibility = View.GONE
+                        clearPhotoPreview()
+                        clearFilePreview()
+                        displaySnackbarOnDelete(view, attachmentType)
+                        return@launch
+                    }
 
-                    clearFilePreview()
-
-                    displaySnackbarOnDelete(
-                        view,
-                        attachmentType,
+                    val slot = attachmentHost.resolveAttachmentSlot(
+                        linkId = boundViewItem.questionnaireItem.linkId,
+                        previousAttachmentUrl = deletedAttachment.url,
+                        responseItemId = null,
                     )
+                    val operationId = UUID.randomUUID().toString()
+                    attachmentHost.currentDraftLogicalId()?.let { draftId ->
+                        val deleteOp = PendingPhotoOperation(
+                            operationId = operationId,
+                            operationType = PhotoOperationType.DELETE,
+                            draftLogicalId = draftId,
+                            questionnaireId = attachmentHost.currentQuestionnaireId(),
+                            practitionerUserId = attachmentHost.currentPractitionerUserId(),
+                            tenantCode = attachmentHost.currentTenantCode(),
+                            siteUrl = attachmentHost.currentSiteUrl(),
+                            linkId = slot.linkId,
+                            itemPath = slot.itemPath,
+                            occurrenceIndex = slot.occurrenceIndex,
+                            slotAmbiguous = slot.isAmbiguous,
+                            previousDocumentId = deletedDocId,
+                            previousAttachmentUrl = deletedAttachment.url,
+                        )
+                        withContext(Dispatchers.IO) {
+                            attachmentHost.writePendingPhotoOperation(deleteOp)
+                        }
+                    }
+
+                    attachmentHost.onAttachmentHandoffStarted(operationId)
+                    try {
+                        // Clear the live answer and related AI extensions first.
+                        boundViewItem.clearAnswer()
+                        val questionnaireItem = boundViewItem.questionnaireItem
+                        questionnaireItem.removeExtension(SUSPICIOUS_NON_SUSPICIOUS_URL)
+                        questionnaireItem.removeExtension(CONFIDENCE_PERCENTAGE_URL)
+                        ModelCatalog.ALL_MEMBER_RESULT_URLS.forEach { questionnaireItem.removeExtension(it) }
+
+                        if (questionnaireViewItem === boundViewItem) {
+                            divider.visibility = View.GONE
+                            clearPhotoPreview()
+                            clearFilePreview()
+                        }
+
+                        // Persist & verify deletion in the draft BEFORE purging the old JPEG/row.
+                        val checkpoint = attachmentHost.checkpointAttachmentDeleted(
+                            slot = slot,
+                            deletedDocumentId = deletedDocId,
+                            operationId = operationId,
+                        )
+                        if (!checkpoint.committed) {
+                            displaySnackbar(view, R.string.upload_failed)
+                            return@launch
+                        }
+                        if (deletedDocId != null && !attachmentHost.isDocumentStillReferenced(deletedDocId)) {
+                            purgeDraftDocumentReference(deletedAttachment.url)
+                        }
+                        displaySnackbarOnDelete(view, attachmentType)
+                    } finally {
+                        attachmentHost.onAttachmentHandoffSettled(operationId)
+                    }
                 }
             }
 
@@ -1068,11 +1318,15 @@ internal object CustomAttachmentViewHolderFactory :
         }
 
 
-    internal fun createDocumentReference(attachmentUri: Uri, mimeType: String): DocumentReference {
+    internal fun createDocumentReference(
+        attachmentUri: Uri,
+        mimeType: String,
+        documentId: String = UUID.randomUUID().toString(),
+    ): DocumentReference {
 
         val doc = DocumentReference().apply {
 
-            id = UUID.randomUUID().toString()
+            id = documentId
 
             addExtension(EXTENSION_FILE_LOCATION, StringType(attachmentUri.toString()))
 

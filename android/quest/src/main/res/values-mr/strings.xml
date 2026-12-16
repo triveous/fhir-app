@@ -146,6 +146,8 @@
     <string name="done">पूर्ण</string>
     <string name="no_unsync_patients">कोणतेही असमर्थित प्रकरणे नाहीत.</string>
     <string name="no_draft_patients">तुमच्याकडे कोणतेही साठवलेले मसुदे नाहीत</string>
+    <string name="loading_drafts">मसुदे लोड करत आहे …</string>
+    <string name="drafts_load_failed">तुमचे मसुदे लोड करता आले नाहीत.</string>
     <string name="no_patients_added">आधीच कोणतेही प्रकरणे सादर केलेली नाहीत</string>
     <string name="delete_draft_desc">तुम्हाला नोंद नष्ट करायची आहे का?</string>
     <string name="delete_draft_title">नोंद नष्ट करा</string>

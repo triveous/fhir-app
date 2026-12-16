@@ -346,6 +346,7 @@ private fun RegisterContent(
     val totalPatientsCount by viewModel.totalPatientsCountStateFlow.collectAsState()
     val caseSyncStatus by viewModel.caseSyncStatusStateFlow.collectAsState()
     val savedRes by viewModel.allSavedDraftResponse.collectAsState()
+    val draftsLoadState by viewModel.draftsLoadState.collectAsState()
     val isFetching by viewModel.isFetchingPatients.collectAsState()
     var deleteDraftId by remember { mutableStateOf("") }
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -374,11 +375,21 @@ private fun RegisterContent(
         // weight(1f) keeps the register's height bounded now that the card sits above it — the
         // populated view hosts a LazyColumn, which cannot measure against an infinite main axis.
         Box(modifier = Modifier.weight(1f)) {
-            if (homePatients.isEmpty() && totalPatientsCount == 0 && savedRes.isEmpty()) {
+            if (
+                homePatients.isEmpty() &&
+                    totalPatientsCount == 0 &&
+                    savedRes.isEmpty() &&
+                    draftsLoadState != DraftsLoadState.FAILED
+            ) {
                 EmptyRegisterView(
                     modifier = modifier,
                     noResultConfig = noResultConfig,
-                    isFetching = isLoadingCases,
+                    loadingText = when {
+                        isLoadingCases -> stringResource(id = org.smartregister.fhircore.quest.R.string.loading_patients)
+                        draftsLoadState == DraftsLoadState.LOADING ->
+                            stringResource(id = org.smartregister.fhircore.quest.R.string.loading_drafts)
+                        else -> null
+                    },
                     onOpenRegistrationForm = onOpenRegistrationForm,
                 )
             } else {
@@ -392,6 +403,7 @@ private fun RegisterContent(
                     totalPatientsCount = totalPatientsCount,
                     caseSyncStatus = caseSyncStatus,
                     savedRes = savedRes,
+                    draftsLoadState = draftsLoadState,
                     isLoadingCases = isLoadingCases,
                     onOpenRegistrationForm = onOpenRegistrationForm,
                     showDeleteDialog = showDeleteDialog,
@@ -419,7 +431,7 @@ private fun RegisterContent(
 private fun EmptyRegisterView(
     modifier: Modifier,
     noResultConfig: NoResultsConfig,
-    isFetching: Boolean,
+    loadingText: String?,
     onOpenRegistrationForm: (QuestionnaireResponse?) -> Unit,
 ) {
     Column(
@@ -449,16 +461,13 @@ private fun EmptyRegisterView(
                     textAlign = TextAlign.Center,
                     color = CRAYOLA_LIGHT,
                 ),
-                text = if (isFetching) {
-                    stringResource(id = org.smartregister.fhircore.quest.R.string.loading_patients)
-                } else {
-                    stringResource(id = org.smartregister.fhircore.quest.R.string.cases_no_draft_patients)
-                },
+                text = loadingText
+                    ?: stringResource(id = org.smartregister.fhircore.quest.R.string.cases_no_draft_patients),
                 modifier = Modifier.padding(horizontal = 40.dp),
             )
         }
 
-        if (isFetching) {
+        if (loadingText != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -496,6 +505,7 @@ private fun PopulatedRegisterView(
     totalPatientsCount: Int,
     caseSyncStatus: Map<String, Boolean>,
     savedRes: List<QuestionnaireResponse>,
+    draftsLoadState: DraftsLoadState,
     isLoadingCases: Boolean,
     onOpenRegistrationForm: (QuestionnaireResponse?) -> Unit,
     showDeleteDialog: Boolean,
@@ -570,6 +580,7 @@ private fun PopulatedRegisterView(
                         ShowDrafts(
                             modifier = modifier,
                             drafts = savedRes.take(MAX_VISIBLE_ITEMS),
+                            loadState = draftsLoadState,
                             viewModel = viewModel,
                             onDeleteResponse = onDeleteDraft,
                             onEditResponse = onEditDraftResponse,
@@ -592,6 +603,7 @@ private fun PopulatedRegisterView(
 fun ShowDrafts(
     modifier: Modifier,
     drafts: List<QuestionnaireResponse>,
+    loadState: DraftsLoadState,
     viewModel: RegisterViewModel,
     onDeleteResponse: (String, Boolean) -> Unit,
     onEditResponse: (QuestionnaireResponse) -> Unit,
@@ -613,11 +625,7 @@ fun ShowDrafts(
                     text = stringResource(id = org.smartregister.fhircore.quest.R.string.draft),
                     style = body14Medium().copy(letterSpacing = 0.8.sp, color = CRAYOLA_LIGHT),
                 )
-                EmptyStateSection(
-                    isFetchingPatients = false,
-                    textLabel = stringResource(id = org.smartregister.fhircore.quest.R.string.no_draft_patients),
-                    icon = painterResource(id = org.smartregister.fhircore.quest.R.drawable.ic_cases_draft),
-                )
+                DraftsPlaceholder(loadState = loadState, onRetry = viewModel::getAllDraftResponses)
             }
         } else {
             DraftsListSection(

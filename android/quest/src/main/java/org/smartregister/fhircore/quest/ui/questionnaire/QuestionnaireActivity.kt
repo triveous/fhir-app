@@ -31,8 +31,11 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.activity.viewModels
 import androidx.core.os.bundleOf
+import androidx.annotation.VisibleForTesting
 import androidx.fragment.app.commit
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.withStarted
 import androidx.activity.result.contract.ActivityResultContracts
 import com.google.android.fhir.datacapture.QuestionnaireFragment
@@ -40,8 +43,16 @@ import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationServices
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import ca.uhn.fhir.context.FhirContext
 import org.hl7.fhir.r4.model.BooleanType
 import org.json.JSONObject
@@ -78,14 +89,20 @@ import org.smartregister.fhircore.quest.R
 import org.smartregister.fhircore.quest.databinding.QuestionnaireActivityBinding
 import org.smartregister.fhircore.quest.util.CASE_LEVEL_AI_RESULT_LINK_ID
 import org.smartregister.fhircore.quest.util.DeviceMetrics
+import org.smartregister.fhircore.quest.util.DraftsUtils
 import org.smartregister.fhircore.quest.util.LocationUtils
 import org.smartregister.fhircore.quest.util.PermissionUtils
 import org.smartregister.fhircore.quest.util.REFER_CASE_URL
 import org.smartregister.fhircore.quest.util.ResourceUtils
 import org.smartregister.fhircore.engine.util.FeatureFlagUtil
+import org.smartregister.fhircore.quest.camerax.AttachmentSlotTarget
+import org.smartregister.fhircore.quest.camerax.PendingCaptureStore
+import org.smartregister.fhircore.quest.camerax.PendingPhotoOperation
+import org.smartregister.fhircore.quest.camerax.PendingPhotoOperationStore
 import org.smartregister.fhircore.quest.ml.AiModelSelection
 import org.smartregister.fhircore.quest.ml.AiModelSelector
 import org.smartregister.fhircore.quest.ml.PyTorchModelPrewarmer
+import org.smartregister.fhircore.quest.ui.register.customui.extractDocumentReferenceId
 import org.smartregister.fhircore.quest.util.PostHogAnalytics
 import org.smartregister.fhircore.quest.util.ScreeningTimer
 import timber.log.Timber
@@ -98,12 +115,14 @@ private const val FLW_DISTRICT_LINK_ID = "patient-address-district"
 private const val FLW_STATE_LINK_ID = "patient-address-state"
 
 @AndroidEntryPoint
-class QuestionnaireActivity : BaseMultiLanguageActivity() {
+class QuestionnaireActivity : BaseMultiLanguageActivity(), QuestionnaireAttachmentHost {
 
   @Inject lateinit var dispatcherProvider: DispatcherProvider
   @Inject lateinit var featureFlagUtil: FeatureFlagUtil
   @Inject lateinit var aiModelSelector: AiModelSelector
   @Inject lateinit var pyTorchModelPrewarmer: PyTorchModelPrewarmer
+  @Inject lateinit var pendingPhotoOperationStore: PendingPhotoOperationStore
+  @Inject lateinit var pendingCaptureStore: PendingCaptureStore
   val viewModel by viewModels<QuestionnaireViewModel>()
   private lateinit var questionnaireConfig: QuestionnaireConfig
   private lateinit var actionParameters: ArrayList<ActionParameter>
@@ -119,6 +138,13 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
   private var suspiciousImagesList: List<String> = emptyList()
   private var openedDraftLogicalId: String? = null
   private var shouldRestoreAutosavedDraft: Boolean = false
+  private var openedFromExistingDraft: Boolean = false
+  private val responseReadMutex = Mutex()
+  private var autosaveLoopJob: Job? = null
+  private val activeAttachmentHandoffs = MutableStateFlow<Set<String>>(emptySet())
+
+  @VisibleForTesting
+  internal var autosaveIntervalMs: Long = DEFAULT_AUTOSAVE_INTERVAL_MS
 
   private val aiResultLauncher =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -232,6 +258,8 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     val restoredScreeningId = savedInstanceState?.getString(SAVED_SCREENING_ID)
     val restoredSubmissionInFlight =
       savedInstanceState?.getBoolean(SAVED_SUBMISSION_IN_FLIGHT, false) == true
+    val restoredOpenedFromDraft =
+      savedInstanceState?.getBoolean(SAVED_OPENED_FROM_DRAFT, false) == true
 
     with(intent) {
       parcelable<QuestionnaireConfig>(QUESTIONNAIRE_CONFIG)?.also { questionnaireConfig = it }
@@ -252,20 +280,22 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
       viewModel.markSubmissionInFlightFromRecreation()
     }
 
+    val intentDraftId =
+      intent.getStringExtra(DRAFT_RESOURCE_ID)?.takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
     openedDraftLogicalId =
-      restoredDraftId?.takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
-        ?: intent.getStringExtra(DRAFT_RESOURCE_ID)?.takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
+      viewModel.activeDraftLogicalId?.takeIf { it.isNotBlank() }
+        ?: restoredDraftId?.takeIf { it.isNotBlank() }?.extractLogicalIdUuid()
+        ?: intentDraftId
         ?: extractResponseLogicalId(questionnaireResponse)
-        ?: if (
-          questionnaireConfig.saveDraft &&
-            !questionnaireConfig.isReadOnly() &&
-            !questionnaireConfig.isEditable()
-        ) {
+        ?: if (isDraftSessionEligibleForConfig()) {
           UUID.randomUUID().toString()
         } else {
           null
         }
-    shouldRestoreAutosavedDraft = savedInstanceState != null && !restoredDraftId.isNullOrBlank()
+    viewModel.activeDraftLogicalId = openedDraftLogicalId
+    openedFromExistingDraft = restoredOpenedFromDraft || intentDraftId != null
+    shouldRestoreAutosavedDraft =
+      (savedInstanceState != null && !restoredDraftId.isNullOrBlank()) || intentDraftId != null
 
     if (viewModel.screeningId == null && isFreshRegistrationQuestionnaire()) {
       viewModel.screeningId = ScreeningTimer.start(DeviceMetrics.batteryPct(this))
@@ -289,6 +319,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     // layout's design-time defaults. Previously this ran inside renderQuestionnaire(), which is
     // skipped on a recreated activity, leaving the placeholder title on screen.
     setupQuestionnaireToolbar()
+    observeDraftAutosaveStatus()
 
     viewModel.questionnaireProgressStateLiveData.observe(this) { progressState ->
       alertDialog =
@@ -307,13 +338,39 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     }
 
     if (viewModel.isSubmissionInFlight()) {
-      Timber.i(
-        "QuestionnaireActivity recreated while submission is already in flight/completed; " +
-          "skipping questionnaire rebuild",
-      )
+      if (viewModel.hasLiveSubmissionInThisProcess() || viewModel.submissionQRResult != null) {
+        Timber.i(
+          "QuestionnaireActivity recreated while submission is already in flight/completed; " +
+            "skipping questionnaire rebuild",
+        )
+        return
+      }
+      // Process died after saving SAVED_SUBMISSION_IN_FLIGHT: reconcile rather than resubmitting
+      // or leaving the user stranded on an empty screen.
+      reconcileRestoredSubmissionAfterProcessDeath(savedInstanceState)
       return
     }
 
+    startQuestionnaireUi(savedInstanceState)
+  }
+
+  private fun reconcileRestoredSubmissionAfterProcessDeath(savedInstanceState: Bundle?) {
+    lifecycleScope.launch {
+      val draftId = openedDraftLogicalId
+      if (!draftId.isNullOrBlank() && viewModel.isResponseAlreadyCompleted(draftId)) {
+        viewModel.removeSubmittedDraft(draftId, draftId)
+        RegisterViewModel.clearOpenedDraftIfMatches(draftId)
+        showToast(getString(R.string.draft_already_submitted), Toast.LENGTH_LONG)
+        finish()
+        return@launch
+      }
+      viewModel.allowSubmissionRetry()
+      showToast(getString(R.string.submission_interrupted_recovery_message), Toast.LENGTH_LONG)
+      startQuestionnaireUi(savedInstanceState)
+    }
+  }
+
+  private fun startQuestionnaireUi(savedInstanceState: Bundle?) {
     // Always (re)build the form, never only on first creation. Turning on battery saver flips the
     // system into dark mode, and that `uiMode` configuration change destroys and recreates this
     // activity; a low-memory kill or a crash restore does the same. `savedInstanceState` is then
@@ -449,38 +506,128 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     super.onSaveInstanceState(outState)
     outState.clear()
     openedDraftLogicalId?.let { outState.putString(SAVED_DRAFT_LOGICAL_ID, it) }
+    outState.putBoolean(SAVED_OPENED_FROM_DRAFT, openedFromExistingDraft)
     viewModel.screeningId?.let { outState.putString(SAVED_SCREENING_ID, it) }
     if (viewModel.isSubmissionInFlight()) {
       outState.putBoolean(SAVED_SUBMISSION_IN_FLIGHT, true)
     }
   }
 
+  override fun onPause() {
+    requestLifecycleFlush()
+    super.onPause()
+  }
+
   override fun onStop() {
-    if (
-      !isFinishing &&
-        ::questionnaireConfig.isInitialized &&
-        questionnaireConfig.saveDraft &&
-        !questionnaireConfig.isReadOnly() &&
-        !questionnaireConfig.isEditable() &&
-        !viewModel.isSubmissionInFlight() &&
-        !viewModel.isDraftSaveInProgress()
-    ) {
-      val draftId = openedDraftLogicalId
-      lifecycleScope.launch {
-        try {
-          val response = retrieveQuestionnaireResponse() ?: return@launch
-          if (draftId != null && response.id.isNullOrBlank()) {
-            response.id = draftId
+    requestLifecycleFlush()
+    super.onStop()
+  }
+
+  override fun onDestroy() {
+    stopAutosaveLoop()
+    super.onDestroy()
+  }
+
+  private fun isDraftSessionEligibleForConfig(): Boolean =
+    ::questionnaireConfig.isInitialized &&
+      questionnaireConfig.saveDraft &&
+      !questionnaireConfig.isReadOnly() &&
+      !questionnaireConfig.isEditable()
+
+  private fun isDraftAutosaveEligible(): Boolean =
+    isDraftSessionEligibleForConfig() &&
+      questionnaire?.experimental != true &&
+      !openedDraftLogicalId.isNullOrBlank() &&
+      !viewModel.isSubmissionInFlight() &&
+      !viewModel.isDraftSaveInProgress()
+
+  private fun isQuestionnaireFragmentReady(): Boolean {
+    val fragment = supportFragmentManager.findFragmentByTag(QUESTIONNAIRE_FRAGMENT_TAG) as? QuestionnaireFragment
+    return fragment != null && fragment.isAdded && fragment.view != null
+  }
+
+  private fun requestLifecycleFlush() {
+    if (isFinishing || !isDraftAutosaveEligible() || !isQuestionnaireFragmentReady()) return
+    lifecycleScope.launch {
+      try {
+        val response = readDetachedQuestionnaireResponse(skipIfBusy = false) ?: return@launch
+        viewModel.autosaveDraftForBackground(response)
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (exception: Exception) {
+        Timber.w(exception, "Failed to collect questionnaire response for lifecycle autosave flush")
+      }
+    }
+  }
+
+  private fun observeDraftAutosaveStatus() {
+    viewBinding.draftAutosaveStatus.setOnClickListener {
+      if (viewModel.draftAutosaveStatus.value is DraftAutosaveStatus.Failed) {
+        retryAutosaveNow()
+      }
+    }
+    lifecycleScope.launch {
+      repeatOnLifecycle(Lifecycle.State.STARTED) {
+        viewModel.draftAutosaveStatus.collect { status ->
+          if (!isDraftSessionEligibleForConfig()) {
+            viewBinding.draftAutosaveStatus.visibility = View.GONE
+            return@collect
           }
-          viewModel.autosaveDraftForBackground(response)
-        } catch (cancellation: CancellationException) {
-          throw cancellation
-        } catch (exception: Exception) {
-          Timber.w(exception, "Failed to collect questionnaire response for background autosave")
+          when (status) {
+            DraftAutosaveStatus.Idle -> viewBinding.draftAutosaveStatus.visibility = View.GONE
+            DraftAutosaveStatus.Saving -> {
+              viewBinding.draftAutosaveStatus.visibility = View.VISIBLE
+              viewBinding.draftAutosaveStatus.text = getString(R.string.draft_status_saving)
+              viewBinding.draftAutosaveStatus.isClickable = false
+            }
+            is DraftAutosaveStatus.Saved -> {
+              viewBinding.draftAutosaveStatus.visibility = View.VISIBLE
+              viewBinding.draftAutosaveStatus.text = getString(R.string.draft_status_saved)
+              viewBinding.draftAutosaveStatus.isClickable = false
+            }
+            is DraftAutosaveStatus.Failed -> {
+              viewBinding.draftAutosaveStatus.visibility = View.VISIBLE
+              viewBinding.draftAutosaveStatus.text = getString(R.string.draft_status_failed_retry)
+              viewBinding.draftAutosaveStatus.isClickable = status.canRetry
+            }
+          }
         }
       }
     }
-    super.onStop()
+  }
+
+  private fun retryAutosaveNow() {
+    if (!isDraftAutosaveEligible() || !isQuestionnaireFragmentReady()) return
+    lifecycleScope.launch {
+      val snapshot = readDetachedQuestionnaireResponse(skipIfBusy = false) ?: return@launch
+      viewModel.flushAutosave(snapshot, forceCheckDisk = true)
+    }
+  }
+
+  private fun startAutosaveLoopIfEligible() {
+    if (!isDraftAutosaveEligible()) return
+    if (autosaveLoopJob?.isActive == true) return
+    autosaveLoopJob =
+      lifecycleScope.launch {
+        repeatOnLifecycle(Lifecycle.State.RESUMED) {
+          if (!viewModel.hasSessionBaselineCaptured() && isQuestionnaireFragmentReady()) {
+            readDetachedQuestionnaireResponse(skipIfBusy = false)?.let { initial ->
+              viewModel.captureInitialDraftBaseline(initial)
+            }
+          }
+          while (isActive && isDraftAutosaveEligible()) {
+            delay(autosaveIntervalMs)
+            if (!isDraftAutosaveEligible() || !isQuestionnaireFragmentReady()) continue
+            val snapshot = readDetachedQuestionnaireResponse(skipIfBusy = true) ?: continue
+            viewModel.enqueueAutosaveSnapshot(snapshot)
+          }
+        }
+      }
+  }
+
+  private fun stopAutosaveLoop() {
+    autosaveLoopJob?.cancel()
+    autosaveLoopJob = null
   }
 
   /** Applies the toolbar chrome. Safe to call on every creation, including a recreated activity. */
@@ -524,10 +671,37 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
         }
 
         try {
+          val draftId = openedDraftLogicalId
+          if (isDraftSessionEligibleForConfig() &&
+            loadedQuestionnaire.experimental != true &&
+            !draftId.isNullOrBlank()
+          ) {
+            if (viewModel.isResponseAlreadyCompleted(draftId)) {
+              viewModel.removeSubmittedDraft(draftId, draftId)
+              RegisterViewModel.clearOpenedDraftIfMatches(draftId)
+              showToast(getString(R.string.draft_already_submitted), Toast.LENGTH_LONG)
+              finish()
+              return@launch
+            }
+            val reconciliationReport = viewModel.reconcilePendingPhotoOperations(draftId)
+            if (reconciliationReport.issues.isNotEmpty() && !isFinishing && !isDestroyed) {
+              AlertDialogue.showInfoAlert(
+                context = this@QuestionnaireActivity,
+                message = getString(R.string.photo_recovery_issue_message),
+                title = getString(R.string.photo_recovery_issue_title),
+              )
+            }
+          }
+
           if (shouldRestoreAutosavedDraft) {
             shouldRestoreAutosavedDraft = false
-            viewModel.loadDraftJsonByLogicalId(openedDraftLogicalId)?.let { restoredJson ->
+            // After a recreation the previous activity's last save may still be running.
+            viewModel.flushAutosave(null)
+            viewModel.loadDraftJsonByLogicalId(draftId)?.let { restoredJson ->
               questionnaireResponse = restoredJson
+              // Restored answers are the user's work, not a blank baseline. Without this, undoing an
+              // edit back to them would look like an emptied form and delete the draft.
+              openedFromExistingDraft = true
             }
           }
           val questionnaireFragmentBuilder = buildQuestionnaireFragment(loadedQuestionnaire)
@@ -543,6 +717,15 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
           }
 
           registerFragmentResultListener()
+          draftId?.let { id ->
+            viewModel.configureDraftAutosaveSession(
+              draftLogicalId = id,
+              questionnaireId = questionnaireConfig.id,
+              openedFromExistingDraft = openedFromExistingDraft,
+              isEligible = isDraftAutosaveEligible(),
+            )
+          }
+          startAutosaveLoopIfEligible()
           ScreeningTimer.markStep(viewModel.screeningId, "questionnaire_loaded")
         } catch (nullPointerException: NullPointerException) {
           Timber.e(nullPointerException, "Failed to render questionnaire ${questionnaireConfig.id}")
@@ -551,6 +734,16 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
         } finally {
           viewModel.setProgressState(QuestionnaireProgressState.QuestionnaireLaunch(false))
         }
+      } else {
+        openedDraftLogicalId?.let { id ->
+          viewModel.configureDraftAutosaveSession(
+            draftLogicalId = id,
+            questionnaireId = questionnaireConfig.id,
+            openedFromExistingDraft = openedFromExistingDraft,
+            isEligible = isDraftAutosaveEligible(),
+          )
+        }
+        startAutosaveLoopIfEligible()
       }
     }
   }
@@ -726,29 +919,48 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
       this,
     ) { _, _ ->
       lifecycleScope.launch {
-        val questionnaireResponse = retrieveQuestionnaireResponse()
-        questionnaireResponse?.language = viewModel.languageCode
         // Close questionnaire if opened in read only mode or if experimental
         if (questionnaireConfig.isReadOnly() || questionnaire?.experimental == true) {
           finish()
           return@launch
         }
-        if (questionnaireResponse != null && questionnaire != null) {
-          if (openedDraftLogicalId != null && questionnaireResponse.id.isNullOrBlank()) {
-            questionnaireResponse.id = openedDraftLogicalId
-          }
-          // Single submission per questionnaire session: a double-tap on submit delivers this
-          // fragment result twice and each pass would extract + save a brand new Patient,
-          // producing the duplicate case registrations seen in production.
-          if (!viewModel.tryStartSubmission()) {
-            Timber.w(
-              "Ignoring duplicate submission of questionnaire ${questionnaireConfig.id}; " +
-                "a submission is already in progress or completed",
-            )
-            return@launch
-          }
-          try {
-            viewModel.run {
+        if (hasUnresolvedAttachmentHandoff()) {
+          releaseQuestionnaireSubmissionLock()
+          showToast(getString(R.string.photo_save_in_progress_wait), Toast.LENGTH_SHORT)
+          return@launch
+        }
+        // Single submission per questionnaire session: acquire the guard BEFORE the first
+        // suspending final read so autosave ticks and Back presses cannot interleave.
+        if (!viewModel.tryStartSubmission()) {
+          Timber.w(
+            "Ignoring duplicate submission of questionnaire ${questionnaireConfig.id}; " +
+              "a submission is already in progress or completed",
+          )
+          return@launch
+        }
+        stopAutosaveLoop()
+        viewModel.prepareCoordinatorForSubmission()
+
+        val questionnaireResponse = readDetachedQuestionnaireResponse(skipIfBusy = false)
+        questionnaireResponse?.language = viewModel.languageCode
+        if (questionnaireResponse == null || questionnaire == null) {
+          viewModel.allowSubmissionRetry()
+          viewModel.resumeCoordinatorAfterTerminalCancel()
+          startAutosaveLoopIfEligible()
+          releaseQuestionnaireSubmissionLock()
+          return@launch
+        }
+        if (openedDraftLogicalId != null) {
+          questionnaireResponse.id = openedDraftLogicalId
+        }
+        // Not isDraftAutosaveEligible(): that is false from here on, because this submission already
+        // holds the latch. Photo operations are not replayed here. The form being submitted is the
+        // truth, and a replay could purge a photo that it still references.
+        if (isDraftSessionEligibleForConfig() && !openedDraftLogicalId.isNullOrBlank()) {
+          viewModel.saveFinalPreSubmitCheckpoint(questionnaireResponse)
+        }
+        try {
+          viewModel.run {
               currentLocation?.let { gpsLocation ->
                 runCatching { ResourceUtils.createFhirLocationFromGpsLocation(gpsLocation = gpsLocation) }
                   .onSuccess { questionnaireResponse.contained.add(it) }
@@ -870,7 +1082,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
                   actionParameters = actionParameters,
                   context = this@QuestionnaireActivity,
                   draftResourceId = openedDraftLogicalId,
-                  onSubmissionAbandoned = ::releaseQuestionnaireSubmissionLock,
+                  onSubmissionAbandoned = ::onQuestionnaireSubmissionAbandoned,
                   onIncompleteSubmission = ::reportIncompleteSubmission,
                 ) { idTypes, qrResult ->
                   viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(false))
@@ -906,7 +1118,7 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
                   actionParameters = actionParameters,
                   context = this@QuestionnaireActivity,
                   draftResourceId = openedDraftLogicalId,
-                  onSubmissionAbandoned = ::releaseQuestionnaireSubmissionLock,
+                  onSubmissionAbandoned = ::onQuestionnaireSubmissionAbandoned,
                   onIncompleteSubmission = ::reportIncompleteSubmission,
                 ) { idTypes, qrResult ->
                   viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(false))
@@ -934,10 +1146,9 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
             Timber.e(exception, "Failed to prepare questionnaire ${questionnaireConfig.id} for submission")
             viewModel.setProgressState(QuestionnaireProgressState.ExtractionInProgress(false))
             viewModel.allowSubmissionRetry()
-            releaseQuestionnaireSubmissionLock()
+            onQuestionnaireSubmissionAbandoned()
             showToast(getString(R.string.questionnaire_submission_failed), Toast.LENGTH_LONG)
           }
-        }
       }
     }
   }
@@ -979,49 +1190,96 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
 
     if (questionnaireConfig.isReadOnly()) {
       finish()
-    } else if (questionnaireConfig.saveDraft) {
-      // One draft per session. Repeated fast presses used to stack a progress dialog, a
-      // saveDraftQuestionnaire() call and a leaked observeForever() each; and because _isDraftSaved
-      // latches to true and was never reset, every observer registered after the first fired
-      // immediately, dismissing the dialog and finishing the activity before its own write landed.
+    } else if (questionnaireConfig.saveDraft && !questionnaireConfig.isEditable()) {
       if (!viewModel.tryStartDraftSave()) {
         Timber.d("Draft save already under way for ${questionnaireConfig.id}; ignoring back press")
         return
       }
+      stopAutosaveLoop()
 
       val dialogue = AlertDialogue.showProgressAlert(this, R.string.extraction_in_progress)
 
       lifecycleScope.launch {
-        val questionnaireResponse = retrieveQuestionnaireResponse()
-        if (questionnaireResponse == null) {
-          // Nothing to save — but the dialog is already up, so it has to come down explicitly or
-          // the user is stranded on a spinner.
-          Timber.w("No questionnaire response to save as draft for ${questionnaireConfig.id}")
-          RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
-          dialogue.dismiss()
-          finish()
-          return@launch
-        }
-        if (openedDraftLogicalId != null && questionnaireResponse.id.isNullOrBlank()) {
-          questionnaireResponse.id = openedDraftLogicalId
-        }
-        viewModel.saveDraftQuestionnaire(questionnaireResponse) { draftSaved ->
-          // An untouched form is abandoned, not drafted — reporting it as a saved draft would
-          // overstate draft usage and hide how often FLWs open the form and back straight out.
-          if (draftSaved) {
-            PostHogAnalytics.capture(
-              PostHogAnalytics.Events.QUESTIONNAIRE_DRAFT_SAVED,
-              questionnaireAnalyticsProps(),
-            )
+        try {
+          val handoffsDrained = drainAttachmentHandoffs()
+          if (!handoffsDrained) {
+            dialogue.dismiss()
+            showDraftSaveFailedOnBackDialog()
+            return@launch
           }
-          RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
-          ScreeningTimer.end(
-            viewModel.screeningId,
-            outcome = if (draftSaved) "draft_saved" else "abandoned",
-            extraProps = screeningCompletionProps(),
-          )
+
+          val questionnaireResponse = readDetachedQuestionnaireResponse(skipIfBusy = false)
+          if (questionnaireResponse == null) {
+            // Nothing to save — but the dialog is already up, so it has to come down explicitly or
+            // the user is stranded on a spinner.
+            Timber.w("No questionnaire response to save as draft for ${questionnaireConfig.id}")
+            RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
+            dialogue.dismiss()
+            finish()
+            return@launch
+          }
+          if (openedDraftLogicalId != null) {
+            questionnaireResponse.id = openedDraftLogicalId
+          }
+
+          val saveResult = viewModel.saveDraftOnBack(questionnaireResponse)
+          when (saveResult.outcome) {
+            DraftPersistOutcome.SAVED -> {
+              PostHogAnalytics.capture(
+                PostHogAnalytics.Events.QUESTIONNAIRE_DRAFT_SAVED,
+                questionnaireAnalyticsProps(),
+              )
+              RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
+              ScreeningTimer.end(
+                viewModel.screeningId,
+                outcome = if (saveResult.draftDeletedAsEmpty) "abandoned" else "draft_saved",
+                extraProps = screeningCompletionProps(),
+              )
+              dialogue.dismiss()
+              finish()
+            }
+            DraftPersistOutcome.UNCHANGED -> {
+              if (viewModel.hasSavedDraftInSession()) {
+                PostHogAnalytics.capture(
+                  PostHogAnalytics.Events.QUESTIONNAIRE_DRAFT_SAVED,
+                  questionnaireAnalyticsProps(),
+                )
+              }
+              RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
+              ScreeningTimer.end(
+                viewModel.screeningId,
+                outcome = if (viewModel.hasPersistedDraft()) "draft_saved" else "abandoned",
+                extraProps = screeningCompletionProps(),
+              )
+              dialogue.dismiss()
+              finish()
+            }
+            DraftPersistOutcome.INELIGIBLE -> {
+              RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
+              ScreeningTimer.end(
+                viewModel.screeningId,
+                outcome = "abandoned",
+                extraProps = screeningCompletionProps(),
+              )
+              dialogue.dismiss()
+              finish()
+            }
+            DraftPersistOutcome.SUPERSEDED -> {
+              dialogue.dismiss()
+              finish()
+            }
+            DraftPersistOutcome.FAILED -> {
+              dialogue.dismiss()
+              showDraftSaveFailedOnBackDialog()
+            }
+          }
+        } catch (cancellation: CancellationException) {
           dialogue.dismiss()
-          finish()
+          throw cancellation
+        } catch (exception: Exception) {
+          Timber.e(exception, "Failed to save draft on back for ${questionnaireConfig.id}")
+          dialogue.dismiss()
+          showDraftSaveFailedOnBackDialog()
         }
       }
     } else {
@@ -1045,7 +1303,210 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     }
   }
 
-  fun activeScreeningId(): String? = viewModel.screeningId
+  private fun showDraftSaveFailedOnBackDialog() {
+    if (isFinishing || isDestroyed) return
+    AlertDialog.Builder(this)
+      .setTitle(R.string.draft_save_failed_title)
+      .setMessage(R.string.draft_save_failed_message)
+      .setCancelable(false)
+      .setPositiveButton(R.string.draft_save_retry) { _, _ ->
+        viewModel.allowDraftSaveRetry()
+        viewModel.resumeCoordinatorAfterTerminalCancel()
+        startAutosaveLoopIfEligible()
+        handleBackPress()
+      }
+      .setNegativeButton(R.string.draft_exit_without_saving) { _, _ ->
+        RegisterViewModel.clearOpenedDraftIfMatches(openedDraftLogicalId)
+        ScreeningTimer.end(
+          viewModel.screeningId,
+          outcome = "abandoned",
+          extraProps = screeningCompletionProps(),
+        )
+        finish()
+      }
+      .setNeutralButton(android.R.string.cancel) { dialog, _ ->
+        dialog.dismiss()
+        viewModel.allowDraftSaveRetry()
+        viewModel.resumeCoordinatorAfterTerminalCancel()
+        startAutosaveLoopIfEligible()
+      }
+      .show()
+  }
+
+  override fun activeScreeningId(): String? = viewModel.screeningId
+
+  override fun isDraftAutosaveActive(): Boolean = isDraftAutosaveEligible()
+
+  override fun currentDraftLogicalId(): String? = openedDraftLogicalId
+
+  override fun currentQuestionnaireId(): String =
+    if (::questionnaireConfig.isInitialized) questionnaireConfig.id else ""
+
+  override fun currentPractitionerUserId(): String = viewModel.getUserName()
+
+  override fun currentTenantCode(): String? = sharedPreferencesHelper.getTenantCode()
+
+  override fun currentSiteUrl(): String? = sharedPreferencesHelper.getFhirBaseUrlWithoutDefaultValue()
+
+  override suspend fun flushDraftBeforeAttachmentAction() {
+    if (!isDraftAutosaveEligible() || !isQuestionnaireFragmentReady()) return
+    val snapshot = readDetachedQuestionnaireResponse(skipIfBusy = false) ?: return
+    viewModel.flushAutosave(snapshot)
+  }
+
+  override suspend fun resolveAttachmentSlot(
+    linkId: String,
+    previousAttachmentUrl: String?,
+    responseItemId: String?,
+  ): AttachmentSlotTarget {
+    val snapshot = readDetachedQuestionnaireResponse(skipIfBusy = false)
+    return PhotoHandoffReconciler.resolveSlotTarget(
+      response = snapshot,
+      linkId = linkId,
+      previousAttachmentUrl = previousAttachmentUrl,
+      responseItemId = responseItemId,
+    )
+  }
+
+  override fun onAttachmentHandoffStarted(operationId: String) {
+    activeAttachmentHandoffs.value = activeAttachmentHandoffs.value + operationId
+  }
+
+  override fun onAttachmentHandoffSettled(operationId: String) {
+    activeAttachmentHandoffs.value = activeAttachmentHandoffs.value - operationId
+  }
+
+  private fun hasUnresolvedAttachmentHandoff(): Boolean =
+    activeAttachmentHandoffs.value.isNotEmpty()
+
+  private suspend fun drainAttachmentHandoffs(timeoutMs: Long = 5_000L): Boolean =
+    withTimeoutOrNull(timeoutMs) {
+      activeAttachmentHandoffs.first { it.isEmpty() }
+      true
+    } ?: false
+
+  override fun writePendingPhotoOperation(operation: PendingPhotoOperation): Boolean =
+    pendingPhotoOperationStore.writeAtomic(operation)
+
+  override suspend fun checkpointAttachmentAdded(
+    slot: AttachmentSlotTarget,
+    expectedDocumentId: String,
+    operationId: String?,
+    previousAttachmentUrl: String?,
+  ): AttachmentCheckpointResult {
+    var verifiedSnapshot: QuestionnaireResponse? = null
+    for (attempt in 0 until ATTACHMENT_PROPAGATION_MAX_ATTEMPTS) {
+      val snapshot = readDetachedQuestionnaireResponse(skipIfBusy = false)
+      if (snapshot != null &&
+        PhotoHandoffReconciler.verifyDocumentPresentAtSlot(snapshot, slot, expectedDocumentId)
+      ) {
+        verifiedSnapshot = snapshot
+        break
+      }
+      if (attempt < ATTACHMENT_PROPAGATION_MAX_ATTEMPTS - 1) {
+        delay(ATTACHMENT_PROPAGATION_RETRY_DELAY_MS)
+      }
+    }
+
+    val snapshotToPersist = verifiedSnapshot ?: return AttachmentCheckpointResult(
+      committed = false,
+      verifiedInResponse = false,
+    )
+
+    val result =
+      viewModel.flushAutosave(
+        response = snapshotToPersist,
+        verifier = { committed ->
+          PhotoHandoffReconciler.verifyDocumentPresentAtSlot(committed, slot, expectedDocumentId)
+        },
+        forceCheckDisk = true,
+      )
+
+    val committed =
+      result.outcome == DraftPersistOutcome.SAVED ||
+        result.outcome == DraftPersistOutcome.UNCHANGED
+    if (committed && !operationId.isNullOrBlank()) {
+      withContext(dispatcherProvider.io()) {
+        pendingPhotoOperationStore.remove(operationId)
+      }
+    }
+    return AttachmentCheckpointResult(committed = committed, verifiedInResponse = true)
+  }
+
+  override suspend fun checkpointAttachmentDeleted(
+    slot: AttachmentSlotTarget,
+    deletedDocumentId: String?,
+    operationId: String?,
+  ): AttachmentCheckpointResult {
+    var verifiedSnapshot: QuestionnaireResponse? = null
+    for (attempt in 0 until ATTACHMENT_PROPAGATION_MAX_ATTEMPTS) {
+      val snapshot = readDetachedQuestionnaireResponse(skipIfBusy = false)
+      if (snapshot != null &&
+        PhotoHandoffReconciler.verifyDocumentAbsentAtSlot(snapshot, slot, deletedDocumentId)
+      ) {
+        verifiedSnapshot = snapshot
+        break
+      }
+      if (attempt < ATTACHMENT_PROPAGATION_MAX_ATTEMPTS - 1) {
+        delay(ATTACHMENT_PROPAGATION_RETRY_DELAY_MS)
+      }
+    }
+
+    val snapshotToPersist = verifiedSnapshot ?: return AttachmentCheckpointResult(
+      committed = false,
+      verifiedInResponse = false,
+    )
+
+    val result =
+      viewModel.flushAutosave(
+        response = snapshotToPersist,
+        verifier = { committed ->
+          PhotoHandoffReconciler.verifyDocumentAbsentAtSlot(committed, slot, deletedDocumentId)
+        },
+        forceCheckDisk = true,
+      )
+
+    val committed =
+      result.outcome == DraftPersistOutcome.SAVED ||
+        result.outcome == DraftPersistOutcome.UNCHANGED
+    if (committed && !operationId.isNullOrBlank()) {
+      withContext(dispatcherProvider.io()) {
+        pendingPhotoOperationStore.remove(operationId)
+      }
+    }
+    return AttachmentCheckpointResult(committed = committed, verifiedInResponse = true)
+  }
+
+  override suspend fun isDocumentStillReferenced(documentReferenceId: String?): Boolean {
+    val docId = documentReferenceId?.takeIf { it.isNotBlank() } ?: return false
+    val liveSnapshot = readDetachedQuestionnaireResponse(skipIfBusy = false)
+    if (liveSnapshot != null && DraftsUtils.responseReferencesDocument(liveSnapshot, docId)) {
+      return true
+    }
+    val liveAttachmentStillReferences =
+      liveSnapshot?.let { response ->
+        extractAllAttachmentIds(response).contains(docId)
+      } ?: false
+    if (liveAttachmentStillReferences) return true
+    return viewModel.isDocumentReferencedInSavedDrafts(docId)
+  }
+
+  private fun extractAllAttachmentIds(response: QuestionnaireResponse): Set<String> {
+    val ids = mutableSetOf<String>()
+    fun walk(items: List<QuestionnaireResponse.QuestionnaireResponseItemComponent>) {
+      items.forEach { item ->
+        item.answer.forEach { ans ->
+          ans.valueAttachment?.url?.let { url ->
+            extractDocumentReferenceId(url)?.let { ids.add(it) }
+          }
+          walk(ans.item)
+        }
+        walk(item.item)
+      }
+    }
+    walk(response.item)
+    return ids
+  }
 
   private fun extractResponseLogicalId(responseJson: String?): String? {
     if (responseJson.isNullOrBlank()) return null
@@ -1097,9 +1558,41 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
         extras.forEach { (key, value) -> put(key, value) }
       }
 
+  private suspend fun readDetachedQuestionnaireResponse(
+    skipIfBusy: Boolean = false,
+  ): QuestionnaireResponse? {
+    if (skipIfBusy) {
+      if (!responseReadMutex.tryLock()) return null
+    } else {
+      responseReadMutex.lock()
+    }
+    return try {
+      // Immediate, so the onPause()/onStop() flush reads the form before onDestroy() cancels it. A
+      // posted read never runs when the activity is recreated.
+      withContext(Dispatchers.Main.immediate) {
+        if (!isQuestionnaireFragmentReady()) return@withContext null
+        val fragment =
+          supportFragmentManager.findFragmentByTag(QUESTIONNAIRE_FRAGMENT_TAG) as? QuestionnaireFragment
+            ?: return@withContext null
+        val response = fragment.getQuestionnaireResponse()
+        openedDraftLogicalId?.let { stableId ->
+          response.id = stableId
+        }
+        response
+      }
+    } finally {
+      responseReadMutex.unlock()
+    }
+  }
+
   private suspend fun retrieveQuestionnaireResponse(): QuestionnaireResponse? =
-    (supportFragmentManager.findFragmentByTag(QUESTIONNAIRE_FRAGMENT_TAG) as QuestionnaireFragment?)
-      ?.getQuestionnaireResponse()
+    readDetachedQuestionnaireResponse(skipIfBusy = false)
+
+  private fun onQuestionnaireSubmissionAbandoned() {
+    releaseQuestionnaireSubmissionLock()
+    viewModel.resumeCoordinatorAfterTerminalCancel()
+    startAutosaveLoopIfEligible()
+  }
 
   /**
    * Names the required questions that stopped the submission, so the user can go and fill them in
@@ -1148,8 +1641,12 @@ class QuestionnaireActivity : BaseMultiLanguageActivity() {
     const val QUESTIONNAIRE_POPULATION_RESOURCES = "questionnairePopulationResources"
     const val DRAFT_RESOURCE_ID = "draftResourceId"
     private const val SAVED_DRAFT_LOGICAL_ID = "savedDraftLogicalId"
+    private const val SAVED_OPENED_FROM_DRAFT = "savedOpenedFromDraft"
     private const val SAVED_SCREENING_ID = "savedScreeningId"
     private const val SAVED_SUBMISSION_IN_FLIGHT = "savedSubmissionInFlight"
+    private const val DEFAULT_AUTOSAVE_INTERVAL_MS = 4_000L
+    private const val ATTACHMENT_PROPAGATION_MAX_ATTEMPTS = 5
+    private const val ATTACHMENT_PROPAGATION_RETRY_DELAY_MS = 100L
 
     fun intentBundle(
       questionnaireConfig: QuestionnaireConfig,

@@ -23,3 +23,11 @@ quest/src/test/java/org/smartregister/fhircore/quest/camerax/CanonicalPhotoOrien
 
 # One-time sync status termination (memory leak fix)
 engine/src/test/java/org/smartregister/fhircore/engine/sync/OneTimeSyncStatusTerminationTest.kt
+
+# Draft autosave: reading the response must not change the form
+quest/src/test/java/org/smartregister/fhircore/quest/ui/questionnaire/QuestionnaireResponseReadIsolationTest.kt
+quest/src/test/java/org/smartregister/fhircore/quest/ui/questionnaire/QuestionnaireActivityAutosaveTest.kt
+
+# Drafts list: loading, empty and failed states
+quest/src/test/java/org/smartregister/fhircore/quest/ui/register/patients/RegisterViewModelDraftsLoadingTest.kt
+quest/src/test/java/org/smartregister/fhircore/quest/ui/register/patients/DraftsSectionTest.kt

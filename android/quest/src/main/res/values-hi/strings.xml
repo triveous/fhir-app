@@ -160,6 +160,8 @@
     <string name="done">किया</string>
     <string name="no_unsync_patients">कोई असिंक मामला नहीं हैं</string>
     <string name="no_draft_patients">आपके पास कोई सेव ड्राफ्ट नहीं हैं</string>
+    <string name="loading_drafts">ड्राफ्ट लोड हो रहे हैं …</string>
+    <string name="drafts_load_failed">आपके ड्राफ्ट लोड नहीं हो सके।</string>
     <string name="no_patients_added">अब तक कोई मामला जमा नहीं किया गया</string>
     <string name="delete_draft_desc">क्या आप रिकॉर्ड हटाना सुनिश्चित हैं?</string>
     <string name="delete_draft_title">रिकॉर्ड हटाएं</string>
