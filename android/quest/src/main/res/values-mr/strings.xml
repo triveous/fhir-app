@@ -293,4 +293,6 @@
     <string name="privacy_policy">गोपनीयता धोरण</string>
     <string name="location_permission_reason">App needs location permission to capture the site location.</string>
 
+    <string name="camera_hold_still">फोटो घेत आहोत… फोन स्थिर ठेवा</string>
+    <string name="camera_photo_taken">फोटो घेतला आहे · पूर्वावलोकन तयार होत आहे…</string>
 </resources>

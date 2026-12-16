@@ -33,6 +33,8 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.fragment.app.Fragment
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
+import org.smartregister.fhircore.quest.ui.register.observeRegister
 import androidx.fragment.app.activityViewModels
 import androidx.fragment.app.viewModels
 import com.google.android.fhir.sync.CurrentSyncJobStatus
@@ -159,20 +161,14 @@ class ViewAllTasksFragment : Fragment(), OnSyncListener {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        tasksViewModel.getAllLatestTasks()
-    }
-
-    override fun onStop() {
-        super.onStop()
-    }
-
     override fun onSync(syncJobStatus: CurrentSyncJobStatus) {
 
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        observeRegister(RegisterUpdates.current.recommendations) {
+            tasksViewModel.getAllLatestTasks()
+        }
 
     }
 

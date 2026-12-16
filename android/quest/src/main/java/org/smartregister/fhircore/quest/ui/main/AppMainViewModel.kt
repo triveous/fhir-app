@@ -58,6 +58,7 @@ import org.smartregister.fhircore.engine.domain.networkUtils.DocumentReferenceCa
 import org.smartregister.fhircore.engine.domain.model.ActionParameter
 import org.smartregister.fhircore.engine.domain.model.ActionParameterType
 import org.smartregister.fhircore.engine.sync.AppSyncWorker
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
 import org.smartregister.fhircore.engine.sync.SyncBroadcaster
 import org.smartregister.fhircore.engine.task.FhirCarePlanGenerator
 import org.smartregister.fhircore.engine.task.FhirCompleteCarePlanWorker
@@ -593,6 +594,7 @@ constructor(
           id = taskId.extractLogicalIdUuid(),
           status = status,
         )
+        RegisterUpdates.current.changed(patientsChanged = false, tasksChanged = true)
       }
     }
   }

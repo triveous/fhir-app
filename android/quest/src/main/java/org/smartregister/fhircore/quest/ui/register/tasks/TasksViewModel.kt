@@ -33,6 +33,9 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.hl7.fhir.r4.model.Coding
 import org.hl7.fhir.r4.model.Enumerations.DataType
@@ -82,7 +85,7 @@ constructor(
   private val _allLatestTasksStateFlow = MutableStateFlow<List<TaskItem>>(emptyList())
   val allLatestTasksStateFlow: StateFlow<List<TaskItem>> = _allLatestTasksStateFlow
 
-  private val _isFetching = MutableStateFlow<Boolean>(false)
+  private val _isFetching = MutableStateFlow<Boolean>(true)
   val isFetching: StateFlow<Boolean> = _isFetching
 
   private val _filteredTasksStateFlow = MutableStateFlow<List<TaskItem>>(emptyList())
@@ -106,26 +109,33 @@ constructor(
     _selectedFilter.value = filter
   }
 
+  private var loadJob: Job? = null
+
   fun getAllLatestTasks() {
-    _isFetching.value = true
-    viewModelScope.launch(dispatcherProvider.io()) {
+    loadJob?.cancel()
+    _isFetching.value = _allLatestTasksStateFlow.value.isEmpty()
+    loadJob = viewModelScope.launch(dispatcherProvider.io()) {
       try {
         val practitionerId = getPractitionerDetails()?.id.toString().substringAfterLast("/")
         val tasks = fhirEngine.loadAssignedTasks(practitionerId, toItem = ::TaskItem)
         val codes = tasks.flatMap { getTaskCodeWithValue(it).orEmpty() }
           .fastDistinctBy { it.first }
           .sortedByDescending { it.second }
+        ensureActive()
+        val selected = _selectedFilter.value
+        val filter = if (_allTaskCodeWithValues.value.isEmpty()) codes.firstOrNull()
+          else codes.firstOrNull { it.first == selected.first } ?: codes.firstOrNull()
         _allTaskCodeWithValues.value = codes
-        codes.firstOrNull()?.let { _selectedFilter.value = it }
+        filter?.let { _selectedFilter.value = it }
         _allLatestTasksStateFlow.value = tasks
       } finally {
-        _isFetching.value = false
+        if (isActive) _isFetching.value = false
       }
     }
   }
 
   fun getFilteredTasks(filter: Pair<String, String>, status: TaskStatus, priority: TaskProgressState) {
-    _isFetching.value = true
+    // Filtering the initial empty list must not end the in-flight database load.
     _filteredTasksStateFlow.value = _allLatestTasksStateFlow.value.fastFilter { item ->
       val matchesCode = getTaskCodeWithValue(item)?.any { it.first == filter.first } == true
       matchesCode && item.task.status != TaskStatus.REJECTED &&
@@ -135,7 +145,6 @@ constructor(
           item.task.output.firstOrNull()?.value.valueToString() == priority.text
         }
     }.sortedByDescending { it.task.meta?.lastUpdated }
-    _isFetching.value = false
   }
 
   internal fun getTaskCodeWithValue(taskWithPatient: TaskItem): List<Pair<String, String>>? {

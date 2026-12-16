@@ -195,6 +195,23 @@
         android:src="@drawable/ic_close_vd_white_24"
         android:layout_height="28dp"/>
 
+    <TextView
+        android:id="@+id/captureHint"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="64dp"
+        android:layout_marginHorizontal="16dp"
+        android:accessibilityLiveRegion="assertive"
+        android:background="@drawable/bg_camera_pill"
+        android:gravity="center"
+        android:padding="16dp"
+        android:text="@string/camera_hold_still"
+        android:textColor="@android:color/white"
+        android:textSize="18sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/cameraControlsll"
         android:layout_width="match_parent"
@@ -319,7 +336,7 @@
                 android:layout_width="56dp"
                 android:layout_height="56dp"
                 android:layout_gravity="center"
-                android:indeterminateTint="@color/colorPrimary"
+                android:indeterminateTint="@android:color/white"
                 android:visibility="gone" />
 
         </FrameLayout>

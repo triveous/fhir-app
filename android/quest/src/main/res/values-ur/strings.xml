@@ -296,4 +296,6 @@
     <string name="agree_privacy_policy">میں آروگیا آروہن سے اتفاق کرتا ہوں</string>
     <string name="privacy_policy">رازداری کی پالیسی</string>
     <string name="location_permission_reason">App needs location permission to capture the site location.</string>
+    <string name="camera_hold_still">تصویر لی جا رہی ہے… فون ساکن رکھیں</string>
+    <string name="camera_photo_taken">تصویر لے لی گئی ہے · پیش منظر تیار ہو رہا ہے…</string>
 </resources>

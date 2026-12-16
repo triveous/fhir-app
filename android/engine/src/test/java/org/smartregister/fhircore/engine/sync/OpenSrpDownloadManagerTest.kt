@@ -47,6 +47,39 @@ class OpenSrpDownloadManagerTest {
 
   private val syncParams = mapOf(ResourceType.Patient to mapOf("_count" to "2"))
 
+  @Test
+  fun patientPagesNotifyBothRegistersOnlyAfterMetadataIsStored() = runTest {
+    val updates = RegisterUpdates()
+    val download = RegisterUpdates.Download(updates)
+    val manager = OpenSrpDownloadManager(syncParams, FakeTimestampContext(), download)
+    manager.getNextRequest()
+    manager.processResponse(patientPage("2026-08-01T10:00:00Z", nextPageUrl = "Patient?page=2"))
+    manager.getNextRequest()
+    manager.processResponse(patientPage("2026-08-01T11:00:00Z"))
+    assertEquals(0L, updates.patients.value)
+    assertEquals(0L, updates.recommendations.value)
+    download.publish()
+    assertEquals(1L, updates.patients.value)
+    assertEquals(1L, updates.recommendations.value)
+  }
+
+  @Test
+  fun emptyAndUnrelatedSyncsDoNotReloadRegistersAndTasksOnlyRefreshRecommendations() {
+    val updates = RegisterUpdates()
+    RegisterUpdates.Download(updates).publish()
+    RegisterUpdates.Download(updates).apply {
+      record(ResourceType.DocumentReference)
+      publish()
+    }
+    assertEquals(0L, updates.recommendations.value)
+    RegisterUpdates.Download(updates).apply {
+      repeat(20) { record(ResourceType.Task) }
+      publish()
+    }
+    assertEquals(0L, updates.patients.value)
+    assertEquals(1L, updates.recommendations.value)
+  }
+
   /** Records what actually reaches persistent storage. */
   private class FakeTimestampContext(initial: Map<ResourceType, String> = emptyMap()) :
     ResourceParamsBasedDownloadWorkManager.TimestampContext {

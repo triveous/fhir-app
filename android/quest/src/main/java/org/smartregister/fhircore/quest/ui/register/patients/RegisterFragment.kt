@@ -39,6 +39,8 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
+import org.smartregister.fhircore.quest.ui.register.observeRegister
 import androidx.fragment.app.activityViewModels
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
@@ -53,7 +55,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -88,6 +90,7 @@ class RegisterFragment : Fragment(), OnSyncListener {
   private val appMainViewModel by activityViewModels<AppMainViewModel>()
   private val registerFragmentArgs by navArgs<RegisterFragmentArgs>()
   private val registerViewModel by viewModels<RegisterViewModel>()
+  private val recommendations by activityViewModels<RegisterViewModel>()
 
   // Track if main sync completed but waiting for image upload completion
   private var isWaitingForImageUpload = false
@@ -191,10 +194,6 @@ class RegisterFragment : Fragment(), OnSyncListener {
     hasShownSyncCompleted = false
     hasShownSyncing = false
 
-    registerViewModel.loadHomePatients()
-    // getAllSyncedPatients() is intentionally not called here: the home register does not display
-    // allSyncedPatientsStateFlow, and loadHomePatients() fetches only the visible summary cards
-    // plus a count query instead of deserializing all 700+ full Patient resources.
     registerViewModel.getAllDraftResponses()
 
     syncListenerManager.registerSyncListener(this, lifecycle)
@@ -255,15 +254,10 @@ class RegisterFragment : Fragment(), OnSyncListener {
           )
         }
       is CurrentSyncJobStatus.Succeeded -> {
-        // Succeeded can fire more than once for a single overall sync: once when the metadata
-        // phase (Patient/QuestionnaireResponse/etc.) finishes, and again later when the image
-        // upload phase that follows it (see AppSyncWorker.performDocumentReferenceUpload) finishes.
-        // A screening image still uploading when the first Succeeded arrives is genuinely pending,
-        // so gating the data refresh behind hasShownSyncCompleted - as the snackbar correctly is,
-        // to avoid showing it twice - left cases stuck showing "pending" after the images finished,
-        // until the user left the tab and came back and got an unconditional reload. The refresh
-        // below runs on every Succeeded; only the snackbar is shown once.
+        // The worker reports register downloads and final image status separately.
+        // Foreground callbacks also handle drafts, AI readiness and user feedback.
         lifecycleScope.launch {
+          registerViewModel.getAllDraftResponses()
           refreshRegisterData()
           // A sync that turned AI on says so instead of the generic "Sync completed". This reports
           // true only once, so the second Succeeded of the same sync falls through as before.
@@ -288,10 +282,6 @@ class RegisterFragment : Fragment(), OnSyncListener {
               ),
             )
           }
-          delay(200)
-          registerViewModel.loadHomePatients()
-          // getAllSyncedPatients() skipped: not displayed on the home register (see onResume).
-          registerViewModel.getAllDraftResponses()
         }
         isWaitingForImageUpload = false
       }
@@ -343,6 +333,14 @@ class RegisterFragment : Fragment(), OnSyncListener {
   }
 
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+    observeRegister(RegisterUpdates.current.patients, registerViewModel::refreshHomeBadges) {
+      registerViewModel.loadHomePatients()
+    }
+    // Give the case cards priority, then warm the recommendations tab once per activity.
+    viewLifecycleOwner.lifecycleScope.launch {
+      registerViewModel.homePatientsStateFlow.first { it.isNotEmpty() }
+      recommendations.prepareRecommendations()
+    }
     viewLifecycleOwner.lifecycleScope.launch {
       // A fragment can outlive several register views. Keep one submission collector per view.
       eventBus.events
@@ -362,6 +360,7 @@ class RegisterFragment : Fragment(), OnSyncListener {
     registerViewModel.purgeSubmittedDraft(questionnaireSubmission.questionnaireResponse.id)
 
     if (questionnaireSubmission.questionnaireConfig.saveQuestionnaireResponse) {
+      registerViewModel.loadHomePatients(questionnaireSubmission.questionnaireResponse.subject.reference)
       appMainViewModel.run {
         onQuestionnaireSubmission(questionnaireSubmission)
 //        retrieveAppMainUiState(refreshAll = false) // Update register counts

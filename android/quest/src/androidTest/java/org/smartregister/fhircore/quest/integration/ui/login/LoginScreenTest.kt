@@ -83,6 +83,9 @@ class LoginScreenTest {
       composeRule.onNodeWithTag(APP_LOGO_TAG).assertExists()
     }
     composeRule.onNodeWithTag(APP_NAME_TEXT_TAG).assertExists()
+    composeRule
+      .onNodeWithText(context.getString(org.smartregister.fhircore.engine.R.string.app_version, 1, "1.0.1"))
+      .assertExists()
     composeRule.onNodeWithTag(USERNAME_FIELD_TAG).assertExists()
     composeRule.onNodeWithTag(PASSWORD_FIELD_TAG).assertExists()
 

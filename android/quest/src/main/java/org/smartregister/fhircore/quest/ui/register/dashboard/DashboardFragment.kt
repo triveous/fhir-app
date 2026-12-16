@@ -35,6 +35,8 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
+import org.smartregister.fhircore.quest.ui.register.observeRegister
 import androidx.fragment.app.activityViewModels
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
@@ -176,7 +178,6 @@ class DashboardFragment : Fragment(), OnSyncListener {
 
     override fun onResume() {
         super.onResume()
-        registerViewModel.getDashboardCasedData()
         syncListenerManager.registerSyncListener(this, lifecycle)
         registerViewModel.getAllUnSyncedPatientsImages()
         registerViewModel.getAllUnSyncedPatients()
@@ -318,6 +319,9 @@ class DashboardFragment : Fragment(), OnSyncListener {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        observeRegister(RegisterUpdates.current.patients) {
+            registerViewModel.getDashboardCasedData()
+        }
         /*viewLifecycleOwner.lifecycleScope.launch {
           viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.CREATED) {
             // Each register should have unique eventId

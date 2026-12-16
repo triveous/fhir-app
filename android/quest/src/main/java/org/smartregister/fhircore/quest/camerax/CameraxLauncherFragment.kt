@@ -131,6 +131,7 @@ class CameraxLauncherFragment : DialogFragment() {
     private lateinit var cameraProviderFuture: ListenableFuture<ProcessCameraProvider>
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var captureButton: AppCompatImageView
+    private lateinit var captureHint: TextView
     private lateinit var captureProgress: ProgressBar
     private lateinit var captureFlashOverlay: View
     private lateinit var processingOverlay: View
@@ -257,6 +258,7 @@ class CameraxLauncherFragment : DialogFragment() {
             2f to view.findViewById<TextView>(R.id.zoom2x),
             3f to view.findViewById<TextView>(R.id.zoom3x),
         )
+        captureHint = view.findViewById(R.id.captureHint)
         captureProgress = view.findViewById(R.id.captureProgress)
         captureFlashOverlay = view.findViewById(R.id.captureFlashOverlay)
         processingOverlay = view.findViewById(R.id.processingOverlay)
@@ -387,8 +389,7 @@ class CameraxLauncherFragment : DialogFragment() {
 
     /** Applies the single source-of-truth [CameraUiState] to the views and camera hardware. */
     private fun render(state: CameraUiState) {
-        // Disabling the shutter also swaps it to the dimmed "busy" drawable (state-list selector),
-        // which together with the spinner makes it obvious a capture is already in progress.
+        // Hide the disabled button during exposure so only the progress ring is visible.
         captureButton.isEnabled = state.shutterEnabled
 
         val inCaptureMode = state.mode == CameraMode.CAPTURE
@@ -430,6 +431,9 @@ class CameraxLauncherFragment : DialogFragment() {
         // Spinner over the shutter while the capture is in flight (before the preview appears).
         captureProgress.visibility =
             if (state.isCapturing && inCaptureMode) View.VISIBLE else View.GONE
+
+        captureHint.visibility = captureProgress.visibility
+        captureButton.visibility = if (state.isCapturing) View.INVISIBLE else View.VISIBLE
 
         // Blocking "processing" overlay shown while a submitted photo is processed/saved, so the
         // user gets clear feedback and cannot submit again (the overlay swallows taps).
@@ -598,21 +602,11 @@ class CameraxLauncherFragment : DialogFragment() {
         runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) }
         activity?.runOnUiThread {
             if (isAdded && view != null) {
+                captureHint.setText(R.string.camera_photo_taken)
+                captureHint.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 animateCaptureFlash()
             }
         }
-    }
-
-    /** Quick scale-down/up on the shutter button so the tap feels tactile. */
-    private fun animateShutterPress() {
-        captureButton.animate()
-            .scaleX(0.85f)
-            .scaleY(0.85f)
-            .setDuration(80)
-            .withEndAction {
-                captureButton.animate().scaleX(1f).scaleY(1f).setDuration(80).start()
-            }
-            .start()
     }
 
     /** Brief white flash over the whole screen, mimicking a standard camera app's capture cue. */
@@ -827,9 +821,8 @@ class CameraxLauncherFragment : DialogFragment() {
         // beginCapture() applies the re-entrancy guard, disables the shutter (via state), records
         // the start time and marks the screening step. It returns false if a capture is in flight.
         if (!cameraxViewModel.beginCapture()) return
-        // Give immediate tactile press feedback while captureProgress spins; shutter click + white
-        // flash fire in onImageSaved() once exposure actually completes so subjects hold still.
-        animateShutterPress()
+        // Reserve the flash, click and haptic feedback for the saved image.
+        captureHint.setText(R.string.camera_hold_still)
         try {
             val file = pendingCaptures.create()
             val outputOptions = ImageCapture.OutputFileOptions.Builder(file).build()

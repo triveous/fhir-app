@@ -295,4 +295,6 @@
     <string name="privacy_policy">গোপনীয়তা নীতি</string>
     <string name="location_permission_reason">App needs location permission to capture the site location.</string>
 
+    <string name="camera_hold_still">ছবি তোলা হচ্ছে… ফোন স্থির রাখুন</string>
+    <string name="camera_photo_taken">ছবি তোলা হয়েছে · প্রিভিউ তৈরি হচ্ছে…</string>
 </resources>

@@ -296,4 +296,6 @@
     <string name="privacy_policy">தனியுரிமை கொள்கை</string>
     <string name="location_permission_reason">App needs location permission to capture the site location.</string>
 
+    <string name="camera_hold_still">படம் எடுக்கப்படுகிறது… தொலைபேசியை அசைக்க வேண்டாம்</string>
+    <string name="camera_photo_taken">படம் எடுக்கப்பட்டது · முன்னோட்டம் தயாராகிறது…</string>
 </resources>

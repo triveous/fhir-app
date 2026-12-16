@@ -437,12 +437,18 @@ fun LoginPage(
           }
         }
       }
-      PoweredByLogos(
-        modifier = modifier
-          .fillMaxWidth()
-          .padding(vertical = 20.dp)
-          .testTag(LOGIN_FOOTER),
-      )
+      Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        PoweredByLogos(modifier = Modifier.fillMaxWidth().testTag(LOGIN_FOOTER))
+        Text(
+          text = stringResource(org.smartregister.fhircore.engine.R.string.app_version, versionCode, versionName),
+          modifier = Modifier.padding(top = 6.dp),
+          fontSize = 11.sp,
+          color = if (applicationConfiguration.useDarkTheme) Color.LightGray else Color.DarkGray,
+        )
+      }
     }
   }
 }

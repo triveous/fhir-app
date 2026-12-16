@@ -58,6 +58,7 @@ import timber.log.Timber
 class OpenSrpDownloadManager(
   syncParams: ResourceSearchParams,
   val context: ResourceParamsBasedDownloadWorkManager.TimestampContext,
+  private val changes: RegisterUpdates.Download? = null,
 ) : DownloadWorkManager {
 
   private val stagedTimestamps = StagedTimestampContext(context)
@@ -86,7 +87,10 @@ class OpenSrpDownloadManager(
   override suspend fun processResponse(response: Resource): Collection<Resource> {
     // Delegate first: this is what stages the watermark for the resources on this page. It also
     // throws on an OperationOutcome, in which case nothing is staged or committed.
-    val resources = downloadWorkManager.processResponse(response).onEach { it.updateLastUpdated() }
+    val resources = downloadWorkManager.processResponse(response).onEach {
+      it.updateLastUpdated()
+      changes?.record(it.resourceType)
+    }
 
     if (response.isSearchSetWithMorePages()) {
       awaitingNextPage = true

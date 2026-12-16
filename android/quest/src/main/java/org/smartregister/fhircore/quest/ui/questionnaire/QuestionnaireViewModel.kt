@@ -76,6 +76,7 @@ import org.smartregister.fhircore.engine.domain.model.ActionParameterType
 import org.smartregister.fhircore.engine.domain.model.isEditable
 import org.smartregister.fhircore.engine.domain.model.isReadOnly
 import org.smartregister.fhircore.engine.rulesengine.ResourceDataRulesExecutor
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
 import org.smartregister.fhircore.engine.sync.SyncBroadcaster
 import org.smartregister.fhircore.engine.task.FhirCarePlanGenerator
 import org.smartregister.fhircore.engine.util.DispatcherProvider
@@ -737,6 +738,7 @@ constructor(
         it.resourceType
       } ?: emptyMap()
 
+    val changes = RegisterUpdates.Download(RegisterUpdates.current)
     bundle.entry?.forEach { bundleEntryComponent ->
       bundleEntryComponent.resource?.run {
         applyResourceMetadata(questionnaireConfig, questionnaireResponse, context)
@@ -802,6 +804,7 @@ constructor(
         this.applyRelatedEntityLocationMetaTag(questionnaireConfig, context, subjectType)
 
         defaultRepository.addOrUpdate(true, resource = this)
+        changes.record(resourceType)
 
         updateGroupManagingEntity(
           resource = this,
@@ -840,6 +843,7 @@ constructor(
       )
       defaultRepository.addOrUpdate(resource = questionnaireResponse)
     }
+    changes.publish()
   }
 
   /**

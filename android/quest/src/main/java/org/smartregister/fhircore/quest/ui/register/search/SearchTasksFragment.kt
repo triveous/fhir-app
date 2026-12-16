@@ -34,6 +34,8 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.testTag
 import androidx.fragment.app.Fragment
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
+import org.smartregister.fhircore.quest.ui.register.observeRegister
 import androidx.fragment.app.activityViewModels
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
@@ -163,12 +165,6 @@ class SearchTasksFragment : Fragment(), OnSyncListener {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        registerViewModel.getAllLatestTasks()
-        //registerViewModel.getFilteredTasks(FilterType.URGENT_REFERRAL, taskStatus, taskPriority)
-    }
-
     override fun onStop() {
         super.onStop()
         registerViewModel.searchText.value = "" // Clear the search term
@@ -243,6 +239,9 @@ class SearchTasksFragment : Fragment(), OnSyncListener {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        observeRegister(RegisterUpdates.current.recommendations) {
+            registerViewModel.getAllLatestTasks()
+        }
         /*viewLifecycleOwner.lifecycleScope.launch {
           viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.CREATED) {
             // Each register should have unique eventId

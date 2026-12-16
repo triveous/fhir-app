@@ -206,10 +206,13 @@ constructor(
 
     override fun getConflictResolver(): ConflictResolver = AcceptLocalConflictResolver
 
+    private val registerChanges = RegisterUpdates.Download(RegisterUpdates.current)
+
     override fun getDownloadWorkManager(): DownloadWorkManager =
         OpenSrpDownloadManager(
             syncParams = syncListenerManager.loadSyncParams(),
             context = appTimeStampContext,
+            changes = registerChanges,
         )
 
     override fun getFhirEngine(): FhirEngine = openSrpFhirEngine
@@ -252,7 +255,12 @@ constructor(
             // getDownloadWorkManager) fails with "Key application is missing in the map".
             syncListenerManager.configurationRegistry.loadConfigurationsIfNotLoaded(applicationContext)
             promoteToForegroundIfAllowed()
-            val metaSyncResult = super.doWork()
+            val metaSyncResult = try {
+                super.doWork()
+            } finally {
+                // Earlier pages may already be committed even on failure. Do not wait for photos.
+                registerChanges.publish()
+            }
             // Feature flags live in an app-config Basic that the normal sync params never download,
             // so refresh them here on every run (this never throws). A flag changed on the server is
             // then live after one sync instead of waiting for the next login.

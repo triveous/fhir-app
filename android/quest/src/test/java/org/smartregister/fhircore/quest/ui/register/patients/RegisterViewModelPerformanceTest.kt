@@ -70,6 +70,7 @@ import org.smartregister.fhircore.engine.data.local.register.RegisterRepository
 import org.smartregister.fhircore.engine.domain.model.FhirResourceConfig
 import org.smartregister.fhircore.engine.domain.model.ResourceConfig
 import org.smartregister.fhircore.engine.rulesengine.ResourceDataRulesExecutor
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
 import org.smartregister.fhircore.engine.util.DispatcherProvider
 import org.smartregister.fhircore.engine.util.FeatureFlagUtil
 import org.smartregister.fhircore.engine.util.SecureSharedPreference
@@ -202,6 +203,113 @@ class RegisterViewModelPerformanceTest {
     }
 
   @Test
+  fun aDownloadDuringRecommendationPreloadRestartsTheReadButOpeningTheTabDoesNot() =
+    runTest(testDispatcher) {
+      val vm = createViewModel()
+      val gson = mockk<com.google.gson.Gson>()
+      val details = org.smartregister.model.practitioner.FhirPractitionerDetails().apply {
+        id = "Practitioner/practitioner-1"
+      }
+      every { vm.sharedPreferencesHelper.gson } returns gson
+      every { vm.sharedPreferencesHelper.read(any(), null) } returns "practitioner-details"
+      every {
+        gson.fromJson("practitioner-details", org.smartregister.model.practitioner.FhirPractitionerDetails::class.java)
+      } returns details
+      val patient = Patient().apply {
+        id = "patient-1"
+        addGeneralPractitioner(org.hl7.fhir.r4.model.Reference("Practitioner/practitioner-1"))
+      }
+      val task = org.hl7.fhir.r4.model.Task().apply {
+        id = "new-task"
+        owner = org.hl7.fhir.r4.model.Reference("Practitioner/practitioner-1")
+        `for` = org.hl7.fhir.r4.model.Reference("Patient/patient-1")
+        status = org.hl7.fhir.r4.model.Task.TaskStatus.REQUESTED
+      }
+      coEvery { fhirEngine.get(ResourceType.Patient, "patient-1") } returns patient
+      var reads = 0
+      coEvery { fhirEngine.search<org.hl7.fhir.r4.model.Task>(any()) } coAnswers {
+        reads++
+        if (reads == 1) kotlinx.coroutines.awaitCancellation()
+        listOf(SearchResult(resource = task, included = null, revIncluded = null))
+      }
+      vm.prepareRecommendations()
+      runCurrent()
+      vm.getAllTasks()
+      runCurrent()
+      assertEquals(1, reads)
+      RegisterUpdates.current.changed(patientsChanged = false, tasksChanged = true)
+      vm.getAllTasks()
+      advanceUntilIdle()
+      assertEquals(2, reads)
+      assertEquals("new-task", vm.newTasksStateFlow.value.single().task.id)
+      assertFalse(vm.isFetchingTasks.value)
+    }
+
+  @Test
+  fun aPatientDownloadInvalidatesThePriorSnapshotAndUpdatesCasesAndDashboard() =
+    runTest(testDispatcher) {
+      val patients = mutableListOf(fhirPatient("old", "Old", "2026-11-01T10:00:00Z"))
+      coEvery { fhirEngine.getUnsyncedLocalChanges() } returns emptyList()
+      coEvery { fhirEngine.search<Patient>(any()) } coAnswers {
+        if (firstArg<Search>().type == ResourceType.Patient) {
+          patients.map { SearchResult(resource = it, included = null, revIncluded = null) }
+        } else emptyList()
+      }
+      val cases = createViewModel()
+      val dashboard = createViewModel()
+      cases.loadHomePatients()
+      advanceUntilIdle()
+      patients.add(fhirPatient("new", "New", "2026-11-02T10:00:00Z"))
+      RegisterUpdates.current.changed(patientsChanged = true, tasksChanged = false)
+      dashboard.getDashboardCasedData()
+      cases.loadHomePatients()
+      advanceUntilIdle()
+      assertEquals("2", dashboard.dashboardDataStateFlow.value.totalCases)
+      assertEquals(listOf("new", "old"), cases.homePatientsStateFlow.value.map { it.logicalId })
+    }
+
+  @Test
+  fun submittedPatientIsVisibleBeforeRegisterReadCompletes() = runTest(testDispatcher) {
+    val patient = fhirPatient("new", "New", "2026-12-04T10:00:00Z").apply {
+      addGeneralPractitioner(org.hl7.fhir.r4.model.Reference("Practitioner/practitioner-1"))
+    }
+    coEvery { fhirEngine.get(ResourceType.Patient, "new") } returns patient
+    coEvery { fhirEngine.search<Patient>(any()) } coAnswers { kotlinx.coroutines.awaitCancellation() }
+    val vm = createViewModel()
+    vm.loadHomePatients("Patient/new")
+    runCurrent()
+    assertEquals("new", vm.homePatientsStateFlow.value.single().logicalId)
+    assertFalse(vm.isFetchingPatients.value)
+    vm.cancelRegisterRefreshJobs()
+  }
+
+  @Test
+  fun seeMoreAndDashboardCanRenderWhileRefreshIsBlocked() = runTest(testDispatcher) {
+    val patients = (1..30).map { fhirPatient("p-$it", "Patient", "2026-11-${it.toString().padStart(2, '0')}T10:00:00Z") }
+    coEvery { fhirEngine.getUnsyncedLocalChanges() } returns emptyList()
+    coEvery { fhirEngine.search<Patient>(any()) } coAnswers {
+      val query = firstArg<Search>()
+      if (query.type == ResourceType.Patient) {
+        patients.take(query.count ?: patients.size).map { SearchResult(resource = it, included = null, revIncluded = null) }
+      } else emptyList()
+    }
+    val home = createViewModel()
+    home.loadHomePatients()
+    advanceUntilIdle()
+    assertEquals(listOf("p-30", "p-29", "p-28"), home.homePatientsStateFlow.value.map { it.logicalId })
+    coEvery { fhirEngine.search<Patient>(any()) } coAnswers { kotlinx.coroutines.awaitCancellation() }
+    val all = createViewModel()
+    val dashboard = createViewModel()
+    all.getAllPatients()
+    dashboard.getDashboardCasedData()
+    runCurrent()
+    assertEquals(home.homePatientsStateFlow.value, all.allPatientSummariesStateFlow.value.take(3))
+    assertFalse(all.isFetching.value)
+    assertEquals("30", dashboard.dashboardDataStateFlow.value.totalCases)
+    assertFalse(dashboard.isFetching.value)
+  }
+
+  @Test
   fun `loadHomePatients keeps top 3 PatientSummary items, sets total count, and skips QR queries when synced`() =
     runTest(testDispatcher) {
       val patients =
@@ -212,7 +320,7 @@ class RegisterViewModelPerformanceTest {
           fhirPatient(id = "p-third", name = "Third", regDate = "2026-12-02T10:00:00Z"),
         )
       val capturedSearches = mutableListOf<Search>()
-      coEvery { fhirEngine.count(any()) } returns 736L
+
       coEvery { fhirEngine.search<Patient>(capture(capturedSearches)) } answers {
         val type = capturedSearches.last().type
         if (type == ResourceType.Patient) {
@@ -229,8 +337,8 @@ class RegisterViewModelPerformanceTest {
 
       val homePatients = viewModel.homePatientsStateFlow.value
       assertEquals(listOf("p-newest", "p-second", "p-third"), homePatients.map { it.logicalId })
-      assertEquals(736, viewModel.totalPatientsCountStateFlow.value)
-      assertEquals(25, capturedSearches.first { it.type == ResourceType.Patient }.count)
+      assertEquals(patients.size, viewModel.totalPatientsCountStateFlow.value)
+      coVerify(exactly = 0) { fhirEngine.count(any()) }
       assertEquals(
         mapOf("p-newest" to true, "p-second" to true, "p-third" to true),
         viewModel.caseSyncStatusStateFlow.value,

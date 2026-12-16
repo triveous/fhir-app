@@ -34,6 +34,8 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.fragment.app.Fragment
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
+import org.smartregister.fhircore.quest.ui.register.observeRegister
 import androidx.fragment.app.activityViewModels
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
@@ -247,8 +249,6 @@ class ViewAllPatientsFragment : Fragment(), OnSyncListener {
     if (!appMainViewModel.isApplicationConfigurationLoaded()) return
     if (from.contains(FilterType.DRAFTS.name, true)) {
       registerViewModel.getAllDraftResponses()
-    } else {
-      registerViewModel.getAllPatients()
     }
     syncListenerManager.registerSyncListener(this, lifecycle)
   }
@@ -273,6 +273,11 @@ class ViewAllPatientsFragment : Fragment(), OnSyncListener {
   }
 
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+    if (!from.contains(FilterType.DRAFTS.name, true)) {
+      observeRegister(RegisterUpdates.current.patients, registerViewModel::refreshAllBadges) {
+        if (appMainViewModel.isApplicationConfigurationLoaded()) registerViewModel.getAllPatients()
+      }
+    }
     /*viewLifecycleOwner.lifecycleScope.launch {
       viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.CREATED) {
         // Each register should have unique eventId

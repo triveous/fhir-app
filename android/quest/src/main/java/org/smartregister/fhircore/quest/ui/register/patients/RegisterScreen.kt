@@ -353,7 +353,7 @@ private fun RegisterContent(
     // An empty register while a sync is downloading is not "no cases" — it is "not here yet". Saying
     // so matters most right after a first-time sync was interrupted, when the register is empty and
     // the resumed sync is the thing that will fill it.
-    val isLoadingCases = isFetching || isSyncing
+    val isLoadingCases = homePatients.isEmpty() && (isFetching || isSyncing)
 
     Column(
         modifier = Modifier
@@ -730,17 +730,16 @@ private fun PatientsListSection(
             .padding(top = 8.dp)
             .fillMaxWidth(),
     ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(ANTI_FLASH_WHITE)
-                .height(300.dp),
-        ) {
-            items(patients, key = { it.logicalId }) { patient ->
-                SyncedPatientCardItem(
-                    patient = patient,
-                    isSynced = caseSyncStatus[patient.logicalId],
-                )
+        androidx.compose.runtime.key(patients.firstOrNull()?.logicalId) {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().height(300.dp).background(ANTI_FLASH_WHITE),
+            ) {
+                items(patients, key = { it.logicalId }) { patient ->
+                    SyncedPatientCardItem(
+                        patient = patient,
+                        isSynced = caseSyncStatus[patient.logicalId],
+                    )
+                }
             }
         }
 

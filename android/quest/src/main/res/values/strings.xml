@@ -388,4 +388,6 @@
     <string name="logout_pending_sync_message">Sync your device before logging out to prevent data loss</string>
     <string name="logout_pending_sync_logout">Log out</string>
     <string name="dialog_close">Close</string>
+    <string name="camera_hold_still">Hold still · Taking photo…</string>
+    <string name="camera_photo_taken">Photo taken · Preparing preview…</string>
 </resources>

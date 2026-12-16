@@ -38,22 +38,20 @@ import androidx.paging.filter
 import ca.uhn.fhir.context.FhirContext
 import ca.uhn.fhir.parser.IParser
 import ca.uhn.fhir.rest.gclient.ReferenceClientParam
-import ca.uhn.fhir.rest.gclient.StringClientParam
+import com.google.android.fhir.get
 import ca.uhn.fhir.rest.gclient.TokenClientParam
 import com.google.android.fhir.FhirEngine
 import com.google.android.fhir.datacapture.extensions.asStringValue
 import com.google.android.fhir.db.ResourceNotFoundException
 import com.google.android.fhir.LocalChange
 import com.google.android.fhir.search.Operation
-import com.google.android.fhir.search.Order
-import com.google.android.fhir.search.Search
 import com.google.android.fhir.search.search
-import com.google.android.fhir.sync.SyncDataParams
 import com.google.gson.Gson
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
@@ -101,6 +99,7 @@ import org.smartregister.fhircore.engine.domain.model.ResourceData
 import org.smartregister.fhircore.engine.domain.model.SnackBarMessageConfig
 import org.smartregister.fhircore.engine.rulesengine.ResourceDataRulesExecutor
 import org.smartregister.fhircore.engine.sync.AppSyncWorker
+import org.smartregister.fhircore.engine.sync.RegisterUpdates
 import org.smartregister.fhircore.engine.util.DispatcherProvider
 import org.smartregister.fhircore.engine.util.SecureSharedPreference
 import org.smartregister.fhircore.engine.util.SharedPreferenceKey
@@ -147,12 +146,6 @@ import javax.inject.Inject
 
 /** Number of patients fetched for the register's quick first-paint preview (matches the home UI). */
 private const val PATIENT_PREVIEW_COUNT = 3
-
-/** Bounded window of recently updated patients fetched on home so registration-date sorting stays accurate without loading all 700+ patients. */
-private const val HOME_PATIENT_FETCH_WINDOW = 25
-
-/** Number of lightweight summaries fetched for immediate first paint on the See-All screen. */
-private const val SEE_ALL_PREVIEW_COUNT = 20
 
 /** Number of cases checked for sync status at a time - roughly what's visible on screen at once. */
 private const val VISIBLE_SYNC_STATUS_CHECK_COUNT = 5
@@ -824,7 +817,7 @@ constructor(
                 ),
             )
             fhirEngine.update(task)
-            getAllTasks()
+            RegisterUpdates.current.changed(patientsChanged = false, tasksChanged = true)
         }
     }
 
@@ -836,43 +829,66 @@ constructor(
     }
 
 
-    /**
-     * @param showLoader false refreshes the lists in place. The full-screen loader replaces the
-     * whole list, so a refresh the user did not ask for (one after a sync) should not raise it.
-     */
+    private var taskLoad: Job? = null
+    @Volatile private var loadedTasks = false
+    private var requestedTaskRevision = -1L
+
+    fun prepareRecommendations() {
+        if (taskLoad == null) getAllTasks(showLoader = false)
+    }
+
     fun getAllTasks(showLoader: Boolean = true) {
-        if (showLoader) _isFetchingTasks.value = true
-        viewModelScope.launch(Dispatchers.IO) {
-            val practitionerDetails = getPractitionerDetails()
-            val practitionerId = practitionerDetails?.id.toString().substringAfterLast("/")
-
-            val tasksWithPatient =
-                fhirEngine.loadAssignedTasks(practitionerId, getUserName(), ::TaskItem)
-
-            _newTasksStateFlow.value =
-                tasksWithPatient.fastFilter { it.task.status == TaskStatus.REQUESTED }
-                    .sortedByDescending { it.task.meta.lastUpdated }
-
-            _pendingTasksStateFlow.value =
-                tasksWithPatient.fastFilter { it.task.status == TaskStatus.INPROGRESS }
-                    .sortedByDescending { it.task.meta.lastUpdated }
-
-            _completedTasksStateFlow.value =
-                tasksWithPatient.fastFilter { it.task.status == TaskStatus.COMPLETED }
-                    .sortedByDescending { it.task.meta.lastUpdated }
-
-            val allCodeAndDisplay = tasksWithPatient.fastMapNotNull { taskWithPatient ->
-                getTaskCodeWithValue(taskWithPatient)
-            }.flatten().distinct()
-
-            _allTaskCodeWithValues.value = allCodeAndDisplay
-
-            _isFetchingTasks.value = false
+        viewModelScope.launch {
+            if (showLoader && !loadedTasks) _isFetchingTasks.value = true
+            val revision = RegisterUpdates.current.recommendations.value
+            if (taskLoad?.isActive == true && requestedTaskRevision == revision) return@launch
+            requestedTaskRevision = revision
+            taskLoad?.cancel()
+            taskLoad = viewModelScope.launch(dispatcherProvider.io()) {
+                try {
+                    loadRecommendations()
+                    ensureActive()
+                    loadedTasks = true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Timber.e(error, "Unable to refresh recommendations")
+                } finally {
+                    if (isActive) _isFetchingTasks.value = false
+                }
+            }
         }
     }
 
-    private var previousCode = ""
+    private suspend fun loadRecommendations() {
+        val practitionerDetails = getPractitionerDetails()
+        val practitionerId = practitionerDetails?.id.toString().substringAfterLast("/")
+
+        val tasksWithPatient =
+            fhirEngine.loadAssignedTasks(practitionerId, getUserName(), ::TaskItem)
+
+        currentCoroutineContext().ensureActive()
+        _newTasksStateFlow.value =
+            tasksWithPatient.fastFilter { it.task.status == TaskStatus.REQUESTED }
+                .sortedByDescending { it.task.meta.lastUpdated }
+
+        _pendingTasksStateFlow.value =
+            tasksWithPatient.fastFilter { it.task.status == TaskStatus.INPROGRESS }
+                .sortedByDescending { it.task.meta.lastUpdated }
+
+        _completedTasksStateFlow.value =
+            tasksWithPatient.fastFilter { it.task.status == TaskStatus.COMPLETED }
+                .sortedByDescending { it.task.meta.lastUpdated }
+
+        val allCodeAndDisplay = tasksWithPatient.fastMapNotNull { taskWithPatient ->
+            getTaskCodeWithValue(taskWithPatient)
+        }.flatten().distinct()
+
+        _allTaskCodeWithValues.value = allCodeAndDisplay
+    }
+
     internal fun getTaskCodeWithValue(taskWithPatient: TaskItem): List<Pair<String, String>>? {
+        var previousCode = ""
         return taskWithPatient.task.input?.fastMapIndexedNotNull { index, input ->
             var codes = input.value?.getNamedProperty("code")?.values?.fastMapNotNull { code ->
                 code.valueToString()
@@ -905,59 +921,42 @@ constructor(
         }?.flatten()?.fastDistinctBy { it.first }
     }
 
+    private var searchLoad: Job? = null
+    private var searchFilter: Job? = null
+    private var currentTaskQuery = ""
+
     fun getAllLatestTasks() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val practitionerDetails = getPractitionerDetails()
-            val practitionerId = practitionerDetails?.id.toString().substringAfterLast("/")
-
-            val tasksWithPatient =
-                fhirEngine.loadAssignedTasks(practitionerId, getUserName(), ::TaskItem)
-
-            _allLatestTasksStateFlow.value = tasksWithPatient
+        searchLoad?.cancel()
+        searchLoad = viewModelScope.launch {
+            val tasks = withContext(dispatcherProvider.io()) {
+                val owner = getPractitionerDetails()?.id.toString().substringAfterLast("/")
+                fhirEngine.loadAssignedTasks(owner, getUserName(), ::TaskItem)
+            }
+            _allLatestTasksStateFlow.value = tasks
+            if (currentTaskQuery.isNotEmpty()) searchTasks(currentTaskQuery)
         }
     }
 
     fun searchTasks(searchText: String) {
-        _searchedTasksStateFlow.value = emptyList()
-        val isPhoneNumber = searchText.toLongOrNull() != null
-        val allTasksWithPatients = _allLatestTasksStateFlow.value
-        val matchedTasksWithPatientList = mutableListOf<TaskItem>()
-
-        viewModelScope.launch(Dispatchers.IO) {
-            allTasksWithPatients.fastForEach { taskItem ->
-                val patient = taskItem.patient
-                patient?.let {
-                    if (isPhoneNumber) {
-                        val phone = patient?.telecom
-                            ?.firstOrNull()
-                            ?.value
-                            ?: ""
-                        if (taskItem.task.status != TaskStatus.REJECTED && phone.contains(searchText)) {
-                            matchedTasksWithPatientList.add(taskItem)
-                        }
-                    } else {
-                        val name = patient?.name
-                            ?.firstOrNull()
-                            ?.given
-                            ?.firstOrNull()
-                            ?.value
-                            ?: ""
-                        if (taskItem.task.status != TaskStatus.REJECTED && name.contains(
-                                searchText,
-                                true
-                            )
-                        ) {
-                            matchedTasksWithPatientList.add(taskItem)
-                        }
-                    }
-                }
+        currentTaskQuery = searchText
+        searchFilter?.cancel()
+        val tasks = _allLatestTasksStateFlow.value
+        val phone = searchText.toLongOrNull() != null
+        searchFilter = viewModelScope.launch {
+            _searchedTasksStateFlow.value = withContext(dispatcherProvider.io()) {
+                tasks.filter { item ->
+                    val patient = item.patient ?: return@filter false
+                    val field = if (phone) patient.telecom.firstOrNull()?.value
+                        else patient.name.firstOrNull()?.given?.firstOrNull()?.value
+                    item.task.status != TaskStatus.REJECTED && field.orEmpty().contains(searchText, true)
+                }.distinctBy { it.task.logicalId }
             }
-            _searchedTasksStateFlow.value =
-                matchedTasksWithPatientList.fastDistinctBy { it.task.logicalId }
         }
     }
 
     fun clearSearch() {
+        currentTaskQuery = ""
+        searchFilter?.cancel()
         _searchedTasksStateFlow.value = emptyList()
     }
 
@@ -1257,34 +1256,64 @@ constructor(
         _isUploadSync.emit(isUploadSync)
     }
 
-    fun getDashboardCasedData() {
-        viewModelScope.launch(dispatcherProvider.io()) {
-            _isFetching.value = true
-            try {
-                val userName = getUserName()
-                val patients = fhirEngine.search<Patient> {
-                    filter(ReferenceClientParam("general-practitioner"), { value = "Practitioner/$userName" })
-                }
-                val now = Calendar.getInstance().apply { firstDayOfWeek = Calendar.MONDAY }
-                val date = now.clone() as Calendar
-                val formats = OpensrpDateUtils.RegistrationDates()
-                var today = 0
-                var week = 0
-                var month = 0
-                patients.fastForEach { row ->
-                    val registered = formats.parse(row.resource) ?: return@fastForEach
-                    date.time = registered
-                    if (date[Calendar.YEAR] == now[Calendar.YEAR]) {
-                        if (date[Calendar.DAY_OF_YEAR] == now[Calendar.DAY_OF_YEAR]) today++
-                        if (date[Calendar.WEEK_OF_YEAR] == now[Calendar.WEEK_OF_YEAR]) week++
-                        if (date[Calendar.MONTH] == now[Calendar.MONTH]) month++
-                    }
-                }
-                _dashboardDataStateFlow.value = DashboardData("$today", "$week", "$month", "${patients.size}")
-            } finally {
-                _isFetching.value = false
+    private class RegisterSnapshot(
+        val engine: FhirEngine,
+        val practitioner: String,
+        val rows: List<PatientSummary>,
+        val revision: Long = RegisterUpdates.current.patients.value,
+    )
+
+    private var registerSnapshot: RegisterSnapshot? = null
+
+    private fun publishSnapshot(snapshot: RegisterSnapshot) {
+        registerSnapshot = snapshot
+        latestRegister = java.lang.ref.WeakReference(snapshot)
+        _totalPatientsCountStateFlow.value = snapshot.rows.size
+    }
+
+    private fun cachedRegister(user: String) = latestRegister.get()?.takeIf {
+        user.isNotBlank() && it.engine === fhirEngine && it.practitioner == user &&
+            it.revision == RegisterUpdates.current.patients.value
+    }
+
+    private fun dashboard(dates: List<Long?>): DashboardData {
+        val now = Calendar.getInstance().apply { firstDayOfWeek = Calendar.MONDAY }
+        val date = now.clone() as Calendar
+        var today = 0
+        var week = 0
+        var month = 0
+        for (registered in dates) {
+            date.timeInMillis = registered ?: continue
+            if (date[Calendar.YEAR] == now[Calendar.YEAR]) {
+                if (date[Calendar.DAY_OF_YEAR] == now[Calendar.DAY_OF_YEAR]) today++
+                if (date[Calendar.WEEK_OF_YEAR] == now[Calendar.WEEK_OF_YEAR]) week++
+                if (date[Calendar.MONTH] == now[Calendar.MONTH]) month++
             }
         }
+        return DashboardData("$today", "$week", "$month", "${dates.size}")
+    }
+
+    private var dashboardJob: Job? = null
+
+    fun getDashboardCasedData() {
+        dashboardJob?.cancel()
+        dashboardJob = viewModelScope.launch(dispatcherProvider.io()) {
+            val user = getUserName()
+            cachedRegister(user)?.let { _dashboardDataStateFlow.value = dashboard(it.rows.map { row -> row.registrationTimestampMs }) }
+            _isFetching.value = _dashboardDataStateFlow.value.totalCases.isEmpty()
+            try {
+                val formats = OpensrpDateUtils.RegistrationDates()
+                val dates = patientsFor(user).map { formats.parse(it.resource)?.time }
+                ensureActive()
+                _dashboardDataStateFlow.value = dashboard(dates)
+            } finally {
+                if (isActive) _isFetching.value = false
+            }
+        }
+    }
+
+    private suspend fun patientsFor(user: String) = fhirEngine.search<Patient> {
+        filter(ReferenceClientParam("general-practitioner"), { value = "Practitioner/$user" })
     }
 
     fun cancelRegisterRefreshJobs() {
@@ -1297,111 +1326,118 @@ constructor(
         getAllUnSyncedImagesJob?.cancel()
     }
 
-    /**
-     * Loads only the top [PATIENT_PREVIEW_COUNT] patients as lightweight [PatientSummary] items and
-     * queries the total patient count via `fhirEngine.count`, avoiding deserializing all 700+ full
-     * HAPI [Patient] resources on the home screen.
-     */
-    fun loadHomePatients() {
+    @Volatile private var pendingSubmission: String? = null
+
+    fun loadHomePatients(submittedReference: String? = null) {
+        if (submittedReference != null) pendingSubmission = submittedReference
+        val submittedPatient = pendingSubmission
         loadHomePatientsJob?.cancel()
-        _isFetchingPatients.value = true
+        _isFetchingPatients.value = _homePatientsStateFlow.value.isEmpty()
         loadHomePatientsJob = viewModelScope.launch(dispatcherProvider.io()) {
             try {
-                val userName = getUserName()
-                val totalCount =
-                    runCatching {
-                        fhirEngine.count(
-                            Search(type = ResourceType.Patient).apply {
-                                filter(
-                                    ReferenceClientParam("general-practitioner"),
-                                    { value = "Practitioner/$userName" },
-                                )
-                            },
-                        ).toInt()
-                    }.getOrNull()
-
-                val dates = OpensrpDateUtils.RegistrationDates()
-                val recentSummaries =
-                    fhirEngine.search<Patient> {
-                        filter(
-                            ReferenceClientParam("general-practitioner"),
-                            { value = "Practitioner/$userName" },
-                        )
-                        sort(StringClientParam(SyncDataParams.LAST_UPDATED_KEY), Order.DESCENDING)
-                        count = HOME_PATIENT_FETCH_WINDOW
-                    }
-                        .fastMap { it.resource.toPatientSummary(dates) }
-                        .sortedByDescending { it.sortTimestampMs }
-
-                ensureActive()
-                val topPatients = recentSummaries.take(PATIENT_PREVIEW_COUNT)
-                _homePatientsStateFlow.value = topPatients
-                _totalPatientsCountStateFlow.value = maxOf(totalCount ?: recentSummaries.size, topPatients.size)
-                _isFetchingPatients.value = false
-                refreshCaseSyncStatusForIds(topPatients.map { it.logicalId }, updateHomeCounts = true)
-            } finally {
-                if (loadHomePatientsJob === coroutineContext[Job]) {
-                    _isFetchingPatients.value = false
+                val user = getUserName()
+                val cached = cachedRegister(user)
+                if (cached != null) {
+                    _isFetchingPatients.value = cached.rows.isEmpty()
+                    _homePatientsStateFlow.value = cached.rows.take(PATIENT_PREVIEW_COUNT)
+                    _totalPatientsCountStateFlow.value = cached.rows.size
                 }
+                // Submission is committed locally before the event. Do not wait for upload.
+                if (submittedPatient?.startsWith("Patient/") == true && user.isNotBlank()) {
+                    val patient = runCatching {
+                        fhirEngine.get<Patient>(submittedPatient.removePrefix("Patient/"))
+                    }.getOrNull()
+                    ensureActive()
+                    if (patient != null && patient.generalPractitioner.any { it.reference == "Practitioner/$user" }) {
+                        val formats = OpensrpDateUtils.RegistrationDates()
+                        val registered = formats.parse(patient)
+                        val submitted = patient.toPatientSummary(formats, registered)
+                        val previous = cached?.rows ?: _homePatientsStateFlow.value
+                        val rows = (listOf(submitted) + previous.filterNot { it.logicalId == submitted.logicalId })
+                            .sortedByDescending { it.sortTimestampMs }
+                        _homePatientsStateFlow.value = rows.take(PATIENT_PREVIEW_COUNT)
+                        if (cached != null) {
+                            publishSnapshot(RegisterSnapshot(fhirEngine, user, rows))
+                        }
+                        _isFetchingPatients.value = false
+                    }
+                }
+                loadRegister(user, home = true)
+                ensureActive()
+                if (pendingSubmission == submittedPatient) pendingSubmission = null
+            } finally {
+                if (isActive) _isFetchingPatients.value = false
             }
         }
     }
 
     fun getAllPatients() {
         getAllPatientsJob?.cancel()
-        _isFetching.value = true
-        _isFetchingPatients.value = true
         getAllPatientsJob = viewModelScope.launch(dispatcherProvider.io()) {
+            val user = getUserName()
+            cachedRegister(user)?.let {
+                _allPatientSummariesStateFlow.value = it.rows
+                _totalPatientsCountStateFlow.value = it.rows.size
+            }
+            _isFetching.value = _allPatientSummariesStateFlow.value.isEmpty()
+            _isFetchingPatients.value = _isFetching.value
             try {
-                val userName = getUserName()
-
-                val dates = OpensrpDateUtils.RegistrationDates()
-                // Quick first paint: surface the most-recently-updated patients right away as
-                // lightweight summaries (cheap DB sort + limit) without retaining HAPI Patient graphs.
-                if (_allPatientSummariesStateFlow.value.isEmpty()) {
-                    runCatching {
-                        fhirEngine.search<Patient> {
-                            filter(
-                                ReferenceClientParam("general-practitioner"),
-                                { value = "Practitioner/$userName" },
-                            )
-                            sort(StringClientParam(SyncDataParams.LAST_UPDATED_KEY), Order.DESCENDING)
-                            count = SEE_ALL_PREVIEW_COUNT
-                        }.fastMap { it.resource.toPatientSummary(dates) }
-                    }
-                        .onSuccess { preview ->
-                            ensureActive()
-                            if (preview.isNotEmpty() && _allPatientSummariesStateFlow.value.isEmpty()) {
-                                _allPatientSummariesStateFlow.value = preview
-                                _isFetchingPatients.value = false
-                                _isFetching.value = false
-                                refreshCaseSyncStatusForIds(preview.map { it.logicalId })
-                            }
-                        }
-                        .onFailure {
-                            if (it is CancellationException) throw it
-                            Timber.e(it, "Quick patient preview failed")
-                        }
-                }
-
-                // Authoritative load: project straight to PatientSummary so the full HAPI Patient
-                // objects can be GC'd immediately instead of remaining pinned in a StateFlow.
-                val summaries = fhirEngine.search<Patient> {
-                    filter(ReferenceClientParam("general-practitioner"), { value = "Practitioner/$userName" })
-                }.fastMap {
-                    it.resource.toPatientSummary(dates)
-                }.sortedByDescending { it.sortTimestampMs }
-
-                ensureActive()
-                _allPatientSummariesStateFlow.value = summaries
-                _totalPatientsCountStateFlow.value = summaries.size
-                refreshCaseSyncStatusForIds(summaries.map { it.logicalId }, limit = summaries.size)
+                loadRegister(user, home = false)
             } finally {
-                if (getAllPatientsJob === coroutineContext[Job]) {
+                if (isActive) {
                     _isFetching.value = false
                     _isFetchingPatients.value = false
                 }
             }
+        }
+    }
+
+    // Registration is an extension, not the last time a patient was edited or synced.
+    // Rank before limiting and publish the visible cards before formatting the rest.
+    private suspend fun loadRegister(user: String, home: Boolean) {
+        val formats = OpensrpDateUtils.RegistrationDates()
+        val revision = RegisterUpdates.current.patients.value
+        val patients = patientsFor(user)
+        currentCoroutineContext().ensureActive()
+        val ranked = patients.map {
+            it.resource to formats.parse(it.resource)
+        }.sortedWith(compareByDescending<Pair<Patient, Date?>> { (patient, date) ->
+            date?.time ?: patient.meta.lastUpdated?.time ?: 0L
+        }.thenBy { it.first.logicalId })
+        currentCoroutineContext().ensureActive()
+        val rows = ArrayList<PatientSummary>(ranked.size)
+        for ((patient, date) in ranked) {
+            currentCoroutineContext().ensureActive()
+            rows.add(patient.toPatientSummary(formats, date))
+            if (home && rows.size == PATIENT_PREVIEW_COUNT) {
+                _homePatientsStateFlow.value = rows.toList()
+                _isFetchingPatients.value = false
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        if (revision != RegisterUpdates.current.patients.value) return
+        val snapshot = RegisterSnapshot(fhirEngine, user, rows, revision)
+        publishSnapshot(snapshot)
+        if (home) {
+            val top = rows.take(PATIENT_PREVIEW_COUNT)
+            _homePatientsStateFlow.value = top
+            refreshCaseSyncStatusForIds(top.map { it.logicalId }, updateHomeCounts = true)
+        } else {
+            _allPatientSummariesStateFlow.value = rows
+            refreshCaseSyncStatusForIds(rows.map { it.logicalId }, limit = rows.size)
+        }
+    }
+
+    fun refreshHomeBadges() {
+        if (loadHomePatientsJob?.isActive != true) {
+            refreshCaseSyncStatusForIds(_homePatientsStateFlow.value.map { it.logicalId }, updateHomeCounts = true)
+        }
+    }
+
+    fun refreshAllBadges() {
+        if (getAllPatientsJob?.isActive != true) {
+            val rows = _allPatientSummariesStateFlow.value
+            refreshCaseSyncStatusForIds(rows.map { it.logicalId }, limit = rows.size)
         }
     }
 
@@ -1948,6 +1984,9 @@ constructor(
     }
 
     companion object {
+        // See More runs in a separate activity. Only the live register owns the summaries.
+        @Volatile private var latestRegister = java.lang.ref.WeakReference<RegisterSnapshot>(null)
+
         private val DOCUMENT_REFERENCE_ID_REGEX = Regex("DocumentReference/([^/]+)/")
         /**
          * Id of the draft most recently opened for editing, so it can be purged once its case is
@@ -2163,8 +2202,8 @@ constructor(
 
     internal fun Patient.toPatientSummary(
         dates: OpensrpDateUtils.RegistrationDates = OpensrpDateUtils.RegistrationDates(),
+        regDate: Date? = dates.parse(this),
     ): PatientSummary {
-        val regDate = dates.parse(this)
         val visitedFormatted = regDate?.let(dates::format).orEmpty()
         val sortTimestampMs = regDate?.time ?: meta?.lastUpdated?.time ?: 0L
 
@@ -2195,6 +2234,7 @@ constructor(
             visitedDateFormatted = visitedFormatted,
             phoneNumber = phoneNumber,
             sortTimestampMs = sortTimestampMs,
+            registrationTimestampMs = regDate?.time,
         )
     }
 
@@ -2272,6 +2312,8 @@ constructor(
         val visitedDateFormatted: String,
         val phoneNumber: String?,
         val sortTimestampMs: Long,
+        // Dashboard periods exclude patients with only a metadata timestamp.
+        val registrationTimestampMs: Long?,
     )
 
     // ResourceData class with all three types and meta information

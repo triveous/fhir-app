@@ -3,6 +3,8 @@ package org.smartregister.fhircore.quest.ui.register.tasks
 import ca.uhn.fhir.rest.gclient.ReferenceClientParam
 import com.google.android.fhir.FhirEngine
 import com.google.android.fhir.search.search
+import com.google.android.fhir.get
+import com.google.android.fhir.db.ResourceNotFoundException
 import org.hl7.fhir.r4.model.Patient
 import org.hl7.fhir.r4.model.Task
 import org.smartregister.fhircore.engine.util.extension.logicalId
@@ -29,13 +31,28 @@ internal suspend fun <T> FhirEngine.loadAssignedTasks(
   if (assigned.isEmpty()) return emptyList()
 
   val patients = mutableMapOf<String, Patient>()
-  search<Patient> {
-    if (patientPractitionerId != null) {
-      filter(ReferenceClientParam("general-practitioner"), { value = "Practitioner/$patientPractitionerId" })
+  // A handful of direct reads avoids decoding hundreds of unrelated patients. Keep the
+  // bulk query for larger queues so the number of round trips stays bounded.
+  if (patientIds.size <= 12 && patientIds.all { it.isNotBlank() && '/' !in it }) {
+    for (id in patientIds) {
+      val patient = try {
+        get<Patient>(id)
+      } catch (_: ResourceNotFoundException) {
+        continue
+      }
+      if (patientPractitionerId == null ||
+        patient.generalPractitioner.any { it.reference == "Practitioner/$patientPractitionerId" }
+      ) patients[id] = patient
     }
-  }.forEach { row ->
-    val id = row.resource.logicalId
-    if (id in patientIds) patients[id] = row.resource
+  } else {
+    search<Patient> {
+      if (patientPractitionerId != null) {
+        filter(ReferenceClientParam("general-practitioner"), { value = "Practitioner/$patientPractitionerId" })
+      }
+    }.forEach { row ->
+      val id = row.resource.logicalId
+      if (id in patientIds) patients[id] = row.resource
+    }
   }
   val seen = mutableSetOf<String>()
   return assigned.mapNotNull { (task, patientId) ->
