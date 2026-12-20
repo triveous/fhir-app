@@ -80,6 +80,7 @@ class QuestionnaireSubmissionGuardrailTest {
                 syncBroadcaster = mockk(relaxed = true),
                 fhirEngine = mockk(relaxed = true),
                 uploadedDocumentReferenceLedger = mockk(relaxed = true),
+                featureFlagUtil = mockk(relaxed = true),
             )
     }
 

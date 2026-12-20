@@ -59,6 +59,31 @@ class FeatureFlagUtil @Inject constructor(
         readFlag(AI_INFERENCE_ENABLED_URL)
 
     /**
+     * Dashboard rule for registration phase: a missing AI flag means inference is enabled.
+     * The add-case path keeps using [isAiInferenceEnabledLocally], which treats missing as false.
+     */
+    suspend fun isAiInferenceEnabledOrMissing(): Boolean {
+        val resourceId = sharedPreferencesHelper.getFeatureFlagsResourceId()
+        refresh(resourceId)
+        val basic = readEngineBasic(resourceId)
+        val extension = basic?.getExtensionByUrl(AI_INFERENCE_ENABLED_URL) ?: return true
+        return extension.value?.primitiveValue()?.toBoolean() ?: true
+    }
+
+    /** Site current phase from `current-screening-phase`, or null when the flag is absent. */
+    suspend fun getCurrentScreeningPhase(): String? {
+        val resourceId = sharedPreferencesHelper.getFeatureFlagsResourceId()
+        refresh(resourceId)
+        val value =
+            readEngineBasic(resourceId)
+                ?.getExtensionByUrl(CURRENT_SCREENING_PHASE_URL)
+                ?.value
+                ?.primitiveValue()
+                ?.trim()
+        return value?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
      * The AI flag as stored on this device: the FhirEngine copy, otherwise the last-known value
      * on disk. Never calls the network and never waits on a refresh in progress. The add-case AI
      * check uses this, so it answers from the device even when the server is down or slow. The
@@ -277,6 +302,9 @@ class FeatureFlagUtil @Inject constructor(
 
         const val AI_INFERENCE_ENABLED_URL =
             "https://midas.iisc.ac.in/fhir/StructureDefinition/ai-inference-enabled"
+
+        const val CURRENT_SCREENING_PHASE_URL =
+            "https://midas.iisc.ac.in/fhir/StructureDefinition/current-screening-phase"
 
         /**
          * Parent (nested) extension that groups the site's AI model settings. Carries no value of
