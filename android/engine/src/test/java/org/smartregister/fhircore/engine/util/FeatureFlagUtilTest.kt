@@ -76,6 +76,28 @@ class FeatureFlagUtilTest {
 
 
   @Test
+  fun testMissingAiFlagCountsAsEnabledForPhase() = runTest {
+    coEvery { fhirEngine.get<Basic>(featureFlagsResourceId) } returns
+      Basic().apply { id = featureFlagsResourceId }
+
+    Assert.assertTrue(featureFlagUtil.isAiInferenceEnabledOrMissing())
+  }
+
+  @Test
+  fun testReadsCurrentScreeningPhase() = runTest {
+    coEvery { fhirEngine.get<Basic>(featureFlagsResourceId) } returns
+      Basic().apply {
+        id = featureFlagsResourceId
+        addExtension().apply {
+          url = FeatureFlagUtil.CURRENT_SCREENING_PHASE_URL
+          setValue(StringType("phase-3"))
+        }
+      }
+
+    Assert.assertEquals("phase-3", featureFlagUtil.getCurrentScreeningPhase())
+  }
+
+  @Test
   fun testReadsUseTenantPrefixedResourceIdFromPreferences() = runTest {
     val tenantResourceId = "staging-2-feature-flags"
     every { sharedPreferencesHelper.getFeatureFlagsResourceId() } returns tenantResourceId

@@ -132,6 +132,7 @@ class QuestionnaireDraftAndSubmissionSafetyTest {
           syncBroadcaster = mockk<SyncBroadcaster>(relaxed = true),
           fhirEngine = fhirEngine,
           uploadedDocumentReferenceLedger = uploadedDocumentReferenceLedger,
+          featureFlagUtil = mockk(relaxed = true),
         ),
       )
   }

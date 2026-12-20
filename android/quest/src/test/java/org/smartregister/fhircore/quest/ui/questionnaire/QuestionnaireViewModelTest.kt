@@ -200,6 +200,7 @@ class QuestionnaireViewModelTest : RobolectricTest() {
           syncBroadcaster = syncBroadcaster,
           fhirEngine = fhirEngine,
           uploadedDocumentReferenceLedger = mockk(relaxed = true),
+          featureFlagUtil = mockk(relaxed = true),
         ),
       )
 

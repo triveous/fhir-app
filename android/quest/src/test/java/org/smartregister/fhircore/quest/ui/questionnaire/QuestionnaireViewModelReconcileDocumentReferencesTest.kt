@@ -73,6 +73,7 @@ class QuestionnaireViewModelReconcileDocumentReferencesTest {
         syncBroadcaster = mockk(relaxed = true),
         fhirEngine = fhirEngine,
         uploadedDocumentReferenceLedger = uploadedDocumentReferenceLedger,
+        featureFlagUtil = mockk(relaxed = true),
       )
     coEvery { fhirEngine.update(resource = anyVararg()) } just runs
   }

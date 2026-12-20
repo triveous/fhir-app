@@ -81,6 +81,7 @@ import org.smartregister.fhircore.engine.sync.RegisterUpdates
 import org.smartregister.fhircore.engine.sync.SyncBroadcaster
 import org.smartregister.fhircore.engine.task.FhirCarePlanGenerator
 import org.smartregister.fhircore.engine.util.DispatcherProvider
+import org.smartregister.fhircore.engine.util.ScreeningPhase
 import org.smartregister.fhircore.engine.util.SecureSharedPreference
 import org.smartregister.fhircore.engine.util.SharedPreferenceKey
 import org.smartregister.fhircore.engine.util.SharedPreferencesHelper
@@ -149,6 +150,7 @@ constructor(
   val syncBroadcaster: SyncBroadcaster,
   val fhirEngine: FhirEngine,
   val uploadedDocumentReferenceLedger: UploadedDocumentReferenceLedger,
+  val featureFlagUtil: org.smartregister.fhircore.engine.util.FeatureFlagUtil,
 ) : ViewModel() {
   private val parser = FhirContext.forR4Cached().newJsonParser()
 
@@ -636,6 +638,8 @@ constructor(
         return@launch
       }
 
+      stampRegistrationScreeningPhase(bundle, questionnaire)
+
       saveExtractedResources(
         bundle = bundle,
         questionnaire = questionnaire,
@@ -733,6 +737,25 @@ constructor(
    * Only fresh registrations are judged on the subject resource. An edit or follow-up already has
    * its subject, and legitimately extracts Observations and Encounters instead.
    */
+  private suspend fun stampRegistrationScreeningPhase(
+    bundle: Bundle,
+    questionnaire: Questionnaire,
+  ) {
+    val questionnaireId = questionnaire.idElement?.idPart ?: questionnaire.logicalId
+    if (!questionnaireId.contains("OralCancerPatientRegistration") &&
+      questionnaire.url?.contains("OralCancerPatientRegistration") != true
+    ) {
+      return
+    }
+    val phase =
+      ScreeningPhase.resolve(
+        aiInferenceEnabled = featureFlagUtil.isAiInferenceEnabledOrMissing(),
+        currentPhase = featureFlagUtil.getCurrentScreeningPhase(),
+        tenantCode = sharedPreferencesHelper.getTenantCode(),
+      )
+    ScreeningPhase.stamp(bundle, phase)
+  }
+
   @VisibleForTesting
   internal fun extractionProducedNothingUsable(
     bundle: Bundle,
